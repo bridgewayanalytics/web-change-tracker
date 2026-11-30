@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ContentGateModal } from "@/components/ContentGateModal";
+import { formatLongDateTime, isLongDateTimeCol } from "@/lib/format-datetime";
 
 // ─── Page labels ─────────────────────────────────────────────────────────────
 
@@ -404,6 +405,8 @@ function ObjectArrayList({ items, col }: { items: Record<string, unknown>[]; col
 
 function CellValue({ col, value }: { col: string; value: unknown }) {
   if (isEmpty(value)) return <span className="text-gray-400">—</span>;
+  if (isLongDateTimeCol(col) && typeof value === "string")
+    return <span className="text-xs text-gray-900 whitespace-nowrap">{formatLongDateTime(value)}</span>;
   if (col === "target_id" && typeof value === "string")
     return <span className="text-xs text-gray-900">{PAGE_LABELS[value] || value}</span>;
   if (col.startsWith("alert_type") && typeof value === "string") return alertTypeBadge(value);
@@ -1562,18 +1565,21 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                 // Track which recording_s3_keys have already been rendered as primary.
                 // Reset per render so order is stable. Plain const — NOT state.
                 const seenRecordings = new Set<string>();
-                // Content-Gate consolidation: rows sharing (agent_call_id, event_preview.match_key)
-                // share ONE Content Gate button. First occurrence owns the button and opens the
-                // modal with the full set of contributing siblings.
+                // Content-Gate consolidation: rows ONLY collapse to one button when they share
+                // (agent_call_id, event_preview.match_key) AND bubble_action.event is set — i.e.
+                // the group is "editing the same event." Pure-library rows with no event action
+                // stay standalone, so e.g. three independent document publications on one page
+                // (ba379f80 pattern) each keep their own Content Gate.
                 const cgGroupSiblings = new Map<string, AlertRow[]>();
                 const cgGroupKeyFor = (r: AlertRow): string => {
                   const cid = String(r.agent_call_id ?? "");
                   const ba = r.bubble_action as Record<string, unknown> | null | undefined;
                   const ep = (ba?.event_preview as Record<string, unknown> | undefined) ?? {};
                   const mk = String(ep.match_key ?? "").trim();
-                  // Rows without a shared event collapse only if agent_call_id matches AND there's
-                  // a match_key; otherwise key on library_item_url so the row stays standalone.
-                  if (mk) return `${cid}::${mk}`;
+                  const eventAction = ba?.event;
+                  // Only consolidate when there's a real event action AND a match_key to anchor on.
+                  if (eventAction && mk && !mk.endsWith("| N/A")) return `${cid}::${mk}`;
+                  // Otherwise key on library_item_url so each row stays its own group.
                   const url = String(r.library_item_url ?? "");
                   return `${cid}::__nomatch__::${url || Math.random().toString(36).slice(2)}`;
                 };
@@ -1607,9 +1613,11 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                 const isLastInCgGroup = nextCgKey !== cgKey;
                 const cgSiblings = cgGroupSiblings.get(cgKey) ?? [row];
                 const cgGroupSize = cgSiblings.length;
-                // Visual grouping (left accent) applies when 2+ rows share the same cgKey
+                // Visual grouping — bolder gray-900 frame when 2+ rows share the cgKey.
+                // Matches the weight of the existing row borders so the group reads as
+                // a cohesive unit rather than a soft tint.
                 const rowAccentClass = cgGroupSize > 1
-                  ? `border-l-4 border-l-indigo-200${isFirstInCgGroup ? " border-t-2 border-t-indigo-200" : ""}${isLastInCgGroup ? " border-b-2 border-b-indigo-200" : ""}`
+                  ? `border-l-[3px] border-l-gray-900${isFirstInCgGroup ? " border-t-2 border-t-gray-900" : ""}${isLastInCgGroup ? " border-b-2 border-b-gray-900" : ""}`
                   : "";
 
                 // Merge real-time row overrides (e.g. transcript_chunks_s3_key after upload)
@@ -1640,7 +1648,7 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                       {/* Actions cell — Re-evaluate + ingest gate, first row of group */}
                       <td className={`${cellClass} bg-white z-[5]`} style={{ width: ACTIONS_COL_WIDTH, minWidth: ACTIONS_COL_WIDTH, position: "sticky", left: ROW_NUM_COL_WIDTH }}>
                         <div className="flex flex-col gap-2">
-                          {canRerun && (
+                          {canRerun && isFirstInCgGroup && (
                             isRunning ? (
                               <div className="flex items-center gap-1.5 text-xs text-gray-500">
                                 <svg className="animate-spin h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none">
@@ -1697,15 +1705,9 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
 
                             // Content Gate consolidation: when 2+ rows share (agent_call_id, match_key),
                             // only the first row owns the button and the modal opens with all siblings.
-                            // Downstream rows in the same group show a muted inline indicator so users
-                            // see the grouping without a duplicate button to click.
-                            if (!isFirstInCgGroup) {
-                              return (
-                                <span className="text-[10px] text-gray-400 italic whitespace-nowrap" title="Published via the group's Content Gate button above">
-                                  · in group
-                                </span>
-                              );
-                            }
+                            // The bold left-frame + hidden Call ID already convey the grouping on
+                            // downstream rows — no inline text noise needed here.
+                            if (!isFirstInCgGroup) return null;
 
                             const bubbleAction = effectiveRow.bubble_action as Record<string, unknown> | null | undefined;
                             const eventAction = bubbleAction?.event;
@@ -1811,9 +1813,11 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                           })()}
                         </div>
                       </td>
-                      {/* Agent Call ID — always sticky */}
+                      {/* Agent Call ID — always sticky. Shown once per cgGroup (first row only). */}
                       <td className={`${cellClass} bg-white z-[5]`} style={{ width: RUN_ID_COL_WIDTH, minWidth: RUN_ID_COL_WIDTH, position: "sticky", left: ROW_NUM_COL_WIDTH + ACTIONS_COL_WIDTH }}>
-                        <span className="text-[11px] text-gray-500 font-mono">{(String(row.agent_call_id ?? "")).slice(-8) || "—"}</span>
+                        {isFirstInCgGroup && (
+                          <span className="text-[11px] text-gray-500 font-mono">{(String(row.agent_call_id ?? "")).slice(-8) || "—"}</span>
+                        )}
                       </td>
                       {columns.map((col, ci) => {
                         const sticky = ci < STICKY_DATA_COLS;

@@ -32,6 +32,10 @@ export type ContentGateDraft = {
   agenda_item_edits: Record<string, Record<string, string>>;  // index → field edits
   deleted_new_indices: number[];
   deleted_existing_indices: number[];
+  // Soft-delete flags for library-item and event cards. Mirror the agenda item
+  // delete pattern — the card stops publishing and shows up in a restore tray.
+  lib_item_deleted?: boolean;
+  event_deleted?: boolean;
 };
 
 function slugForUrl(libraryItemUrl: string | null | undefined): string {

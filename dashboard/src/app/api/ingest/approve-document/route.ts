@@ -64,18 +64,19 @@ async function proxyRemoteUrlToS3(url: string, filename: string): Promise<string
 }
 
 // POST /api/ingest/approve-document
-// Allowed destination namespaces (per docs/integration/newsreel-ingest-api.md).
-// Anything outside this set gets a 400 from the upstream API, so we gate it here too.
+// Allowed destination namespaces — canonical names per newsreel-document-upload.md
+// spec. The art-newsreel-generation chat's search tool only searches these exact
+// namespace strings; sending the wrong name lands the document in a namespace
+// nothing searches (invisible success — the UI says "Added" but the chat can
+// never retrieve it). Old `ba:*` names caused exactly that bug before 2026-11-24.
 const ALLOWED_NAMESPACES = new Set([
   "newsreel-generation:ART",
   "naic-proceedings",
-  "bridgeway-sharepoint",
-  "art-state-system",
-  "ba:chronicles",
-  "ba:newsreels",
-  "ba:NAIC Guidelines",
-  "ba:International Guidelines",
-  "ba:Rating Agencies",
+  "naic-guidelines",
+  "international-guidelines",
+  "rating-agency-methodologies",
+  "art-chronicles",
+  "art-newsreels",
 ]);
 const DEFAULT_NAMESPACE = "newsreel-generation:ART";
 

@@ -1374,6 +1374,8 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
   // These must be declared before the derived activeNewAgendaItems that use them
   const [deletedNewIndices, setDeletedNewIndices] = useState<Set<number>>(new Set());
   const [deletedExistingIndices, setDeletedExistingIndices] = useState<Set<number>>(new Set());
+  const [libItemDeleted, setLibItemDeleted] = useState<boolean>(false);
+  const [eventDeleted, setEventDeleted] = useState<boolean>(false);
   // Per-item edit state: index → { Bubble field label → value }
   const [agendaItemEdits, setAgendaItemEdits] = useState<Record<number, Record<string, string>>>({});
   // Backwards compat: title shortcut (reads from the structured map)
@@ -1650,6 +1652,8 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
         agenda_item_edits?: Record<string, Record<string, string>>;
         deleted_new_indices?: number[];
         deleted_existing_indices?: number[];
+        lib_item_deleted?: boolean;
+        event_deleted?: boolean;
       } | null }) => {
         const draft = d.draft;
         if (draft) {
@@ -1663,6 +1667,8 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
           }
           if (draft.deleted_new_indices)      setDeletedNewIndices(new Set(draft.deleted_new_indices));
           if (draft.deleted_existing_indices) setDeletedExistingIndices(new Set(draft.deleted_existing_indices));
+          if (typeof draft.lib_item_deleted === "boolean") setLibItemDeleted(draft.lib_item_deleted);
+          if (typeof draft.event_deleted === "boolean") setEventDeleted(draft.event_deleted);
         }
       })
       .catch(() => {})
@@ -1677,10 +1683,10 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
   // if the user closes the modal fast"). Even with 1s there's a window where a
   // close-before-fire cancels the save — the unmount flush below covers that.
   const draftStateRef = useRef({
-    libEdits, eventEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices,
+    libEdits, eventEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices, libItemDeleted, eventDeleted,
   });
   useEffect(() => {
-    draftStateRef.current = { libEdits, eventEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices };
+    draftStateRef.current = { libEdits, eventEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices, libItemDeleted, eventDeleted };
   });
   useEffect(() => {
     if (!draftLoaded || !agentCallId) return;
@@ -1689,11 +1695,13 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
       Object.keys(eventEdits).length > 0 ||
       Object.keys(agendaItemEdits).length > 0 ||
       deletedNewIndices.size > 0 ||
-      deletedExistingIndices.size > 0;
+      deletedExistingIndices.size > 0 ||
+      libItemDeleted || eventDeleted;
     console.log("[content-gate-draft] edit observed — will save in 1s", {
       libEdits, eventEdits, agendaItemEdits,
       deletedNewCount: deletedNewIndices.size,
       deletedExistingCount: deletedExistingIndices.size,
+      libItemDeleted, eventDeleted,
       hasAnyEdit,
     });
     const body = {
@@ -1707,6 +1715,8 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
         ),
         deleted_new_indices: Array.from(deletedNewIndices),
         deleted_existing_indices: Array.from(deletedExistingIndices),
+        lib_item_deleted: libItemDeleted,
+        event_deleted: eventDeleted,
       },
     };
     const timer = setTimeout(() => {
@@ -1730,7 +1740,7 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
         .catch(e => console.error("[content-gate-draft] POST /draft failed", e));
     }, 1000);
     return () => clearTimeout(timer);
-  }, [draftLoaded, agentCallId, draftLibraryUrl, libEdits, eventEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices]);
+  }, [draftLoaded, agentCallId, draftLibraryUrl, libEdits, eventEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices, libItemDeleted, eventDeleted]);
 
   // Unmount flush. If the user closes the modal before the 1s debounce fires,
   // push whatever state is currently in the ref synchronously so nothing is
@@ -1744,7 +1754,8 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
         Object.keys(s.eventEdits).length > 0 ||
         Object.keys(s.agendaItemEdits).length > 0 ||
         s.deletedNewIndices.size > 0 ||
-        s.deletedExistingIndices.size > 0;
+        s.deletedExistingIndices.size > 0 ||
+        s.libItemDeleted || s.eventDeleted;
       if (!hasAnyEdit) return;
       const body = {
         agent_call_id: agentCallId,
@@ -1757,6 +1768,8 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
           ),
           deleted_new_indices: Array.from(s.deletedNewIndices),
           deleted_existing_indices: Array.from(s.deletedExistingIndices),
+          lib_item_deleted: s.libItemDeleted,
+          event_deleted: s.eventDeleted,
         },
       };
       console.log("[content-gate-draft] unmount flush → POST /draft");
@@ -2050,16 +2063,17 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
   // When a row has both a transcript AND a document URL, the transcript is the
   // authoritative payload (it's the richer text). Each destination has independent
   // per-namespace state so a user can send the same content to several KBs.
+  // Canonical pgvector namespace values per newsreel-document-upload.md spec.
+  // These are the EXACT strings the art-newsreel-generation chat searches at
+  // query time — any other name lands the doc in an unqueried namespace.
   const VECTOR_STORE_DESTINATIONS: Array<{ value: string; label: string; disabledReason?: string }> = [
-    { value: "newsreel-generation:ART",   label: "Newsreel Generation" },
-    { value: "naic-proceedings",          label: "NAIC Proceedings" },
-    { value: "bridgeway-sharepoint",      label: "Bridgeway SharePoint" },
-    { value: "art-state-system",          label: "ART State System" },
-    { value: "ba:chronicles",             label: "Chronicles (ba:*)",             disabledReason: "ba:* namespaces: your upload won't dedupe against content Bubble sync already provides." },
-    { value: "ba:newsreels",              label: "Newsreels (ba:*)",              disabledReason: "ba:* namespaces: your upload won't dedupe against content Bubble sync already provides." },
-    { value: "ba:NAIC Guidelines",        label: "NAIC Guidelines (ba:*)",        disabledReason: "ba:* namespaces: your upload won't dedupe against content Bubble sync already provides." },
-    { value: "ba:International Guidelines", label: "International Guidelines (ba:*)", disabledReason: "ba:* namespaces: your upload won't dedupe against content Bubble sync already provides." },
-    { value: "ba:Rating Agencies",        label: "Rating Agencies (ba:*)",        disabledReason: "ba:* namespaces: your upload won't dedupe against content Bubble sync already provides." },
+    { value: "newsreel-generation:ART",       label: "Newsreel Generation" },
+    { value: "naic-proceedings",              label: "NAIC Proceedings" },
+    { value: "naic-guidelines",               label: "NAIC Guidelines" },
+    { value: "international-guidelines",      label: "International Guidelines" },
+    { value: "rating-agency-methodologies",   label: "Rating Agency Methodologies" },
+    { value: "art-chronicles",                label: "ART Chronicles" },
+    { value: "art-newsreels",                 label: "ART Newsreels" },
   ];
 
   const libraryVectorStoreOptions = useMemo((): VectorStoreOption[] => {
@@ -2132,38 +2146,8 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
             <ValidationBanner result={validation} />
           )}
 
-          {/* Consolidated-group banner — appears when 2+ sibling rows share this event */}
-          {(() => {
-            const sibs = siblingRows ?? [row];
-            const otherSiblings = sibs.filter(r => r !== row);
-            if (otherSiblings.length === 0) return null;
-            const urls = new Set<string>();
-            for (const s of sibs) {
-              const u = String(s.library_item_url ?? "");
-              if (u && u !== "N/A") urls.add(u);
-            }
-            const libCount = urls.size;
-            return (
-              <div className="mb-3 rounded border border-indigo-200 bg-indigo-50 px-3 py-2 text-[12px] text-indigo-900">
-                <div className="flex items-start gap-2">
-                  <svg className="w-4 h-4 mt-0.5 flex-shrink-0 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M8 7v10m8-10v10M4 7h16M4 12h16M4 17h16" />
-                  </svg>
-                  <div>
-                    <div className="font-medium">Consolidated Content Gate — {sibs.length} alert rows in this group</div>
-                    <div className="text-[11px] opacity-80 mt-0.5">
-                      All rows target the same event ({libCount} distinct library item{libCount === 1 ? "" : "s"}).
-                      Publishing the event here publishes it once for the entire group.
-                      Stacked per-library-item publishing is coming in the next iteration — for now, the library
-                      item below reflects the row you clicked (<span className="font-mono text-[10px]">…{String(row.agent_call_id ?? "").slice(-8)}</span>).
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })()}
 
-          {hasAnyAgenda && (() => {
+          {(hasAnyAgenda || (hasAgenda && (deletedNewIndices.size + deletedExistingIndices.size > 0))) && (() => {
             const isDone = sections.agenda_items.status === "done";
             const newCount      = activeNewAgendaItems.length;
             const existingCount = activeExistingAgendaItems.length;
@@ -2243,6 +2227,56 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
 
               {/* Item list — new items (editable) first, then existing items (read-only, deletable) */}
               <div className="px-4 py-3 space-y-3">
+                {/* ── Deleted agenda items tray — restore UI, pinned at top so it's never hidden below the fold */}
+                {!isDone && (deletedNewIndices.size + deletedExistingIndices.size > 0) && (() => {
+                  const deletedNew = Array.from(deletedNewIndices)
+                    .map(i => ({ kind: "new" as const, i, item: newAgendaItems[i] }))
+                    .filter(e => e.item);
+                  const deletedExisting = Array.from(deletedExistingIndices)
+                    .map(i => ({ kind: "existing" as const, i, item: existingAgendaItems[i] }))
+                    .filter(e => e.item);
+                  const deleted = [...deletedNew, ...deletedExisting];
+                  const n = deleted.length;
+                  const restoreNew = (i: number) =>
+                    setDeletedNewIndices(prev => { const s = new Set(Array.from(prev)); s.delete(i); return s; });
+                  const restoreExisting = (i: number) =>
+                    setDeletedExistingIndices(prev => { const s = new Set(Array.from(prev)); s.delete(i); return s; });
+                  return (
+                    <details className="rounded-md border border-amber-200 bg-amber-50">
+                      <summary className="cursor-pointer select-none px-3 py-2 text-[12px] font-medium text-amber-900 hover:bg-amber-100 rounded-md flex items-center gap-1.5">
+                        <svg className="w-3.5 h-3.5 flex-shrink-0 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M9 14l-4-4 4-4M5 10h11a4 4 0 014 4v2" />
+                        </svg>
+                        Deleted {n === 1 ? "1 agenda item" : `${n} agenda items`}
+                        <span className="text-amber-700 font-normal text-[11px]">(click to expand and restore)</span>
+                      </summary>
+                      <ul className="px-3 pb-2 space-y-1 border-t border-amber-200">
+                        {deleted.map(entry => {
+                          const title = stripStatusPrefix(entry.item.title) || "(untitled)";
+                          const badge = entry.kind === "new"
+                            ? <span className="text-[9px] font-medium bg-green-100 text-green-700 rounded px-1.5 py-0.5 uppercase tracking-wider">New</span>
+                            : <span className="text-[9px] font-medium bg-blue-100 text-blue-700 rounded px-1.5 py-0.5 uppercase tracking-wider">{(entry.item.status || "Existing").toLowerCase() === "updated" ? "Updated" : "Existing"}</span>;
+                          return (
+                            <li key={`del-${entry.kind}-${entry.i}`} className="flex items-center gap-2 text-[11px] text-gray-700 py-1">
+                              <span className="flex-1 truncate flex items-center gap-1.5" title={title}>
+                                {badge}
+                                <span>{title}</span>
+                              </span>
+                              <button
+                                onClick={() => entry.kind === "new" ? restoreNew(entry.i) : restoreExisting(entry.i)}
+                                className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 whitespace-nowrap px-2 py-0.5 rounded hover:bg-indigo-50"
+                                title="Restore this agenda item"
+                              >
+                                ↩ Restore
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </details>
+                  );
+                })()}
+
                 {/* NEW items — editable fields + delete */}
                 {newAgendaItems.map((item, i) => {
                   if (deletedNewIndices.has(i)) return null;
@@ -2362,6 +2396,7 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
                     </div>
                   );
                 })}
+
               </div>
               {/* Error */}
               {sections.agenda_items.status === "error" && sections.agenda_items.error && (
@@ -2385,77 +2420,147 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
             );
           })()}
 
-          {libAction && (
-            <div className="space-y-1.5">
-              {sections.library_item.status === "error" && sections.library_item.error && (
-                <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2 leading-relaxed">
-                  {sections.library_item.error}
-                </div>
-              )}
-              {libTypeWarning && (
-                <div className={`text-[11px] rounded-md px-3 py-2 leading-relaxed border ${libTypeWarning.severity === "error" ? "text-red-700 bg-red-50 border-red-200" : "text-amber-700 bg-amber-50 border-amber-200"}`}>
-                  <div className="font-semibold">
-                    {libTypeWarning.severity === "error" ? "✕" : "⚠"} Type: {libTypeWarning.message}
+          {libAction && (libItemDeleted
+            ? (
+              <details className="rounded-md border border-amber-200 bg-amber-50">
+                <summary className="cursor-pointer select-none px-3 py-2 text-[12px] font-medium text-amber-900 hover:bg-amber-100 rounded-md flex items-center gap-1.5">
+                  <svg className="w-3.5 h-3.5 flex-shrink-0 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9 14l-4-4 4-4M5 10h11a4 4 0 014 4v2" />
+                  </svg>
+                  Deleted library item
+                  <span className="text-amber-700 font-normal text-[11px]">(click to expand and restore)</span>
+                </summary>
+                <ul className="px-3 pb-2 border-t border-amber-200">
+                  <li className="flex items-center gap-2 text-[11px] text-gray-700 py-1.5">
+                    <span className="flex-1 truncate" title={safeStr(libPreview.title) || libItemTitle || ""}>
+                      <span className="text-[9px] font-medium bg-purple-100 text-purple-700 rounded px-1.5 py-0.5 uppercase tracking-wider mr-1.5">Library Item</span>
+                      {safeStr(libPreview.title) || libItemTitle || "(untitled)"}
+                    </span>
+                    <button
+                      onClick={() => setLibItemDeleted(false)}
+                      className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 whitespace-nowrap px-2 py-0.5 rounded hover:bg-indigo-50"
+                      title="Restore the library item"
+                    >
+                      ↩ Restore
+                    </button>
+                  </li>
+                </ul>
+              </details>
+            )
+            : (
+              <div className="space-y-1.5 relative">
+                {sections.library_item.status !== "done" && (
+                  <button
+                    onClick={() => setLibItemDeleted(true)}
+                    className="absolute top-2 right-2 z-10 text-gray-300 hover:text-red-500 transition-colors text-[16px] leading-none bg-white rounded-full w-5 h-5 flex items-center justify-center shadow-sm border border-gray-200"
+                    title="Remove the library item from this publish"
+                  >×</button>
+                )}
+                {sections.library_item.status === "error" && sections.library_item.error && (
+                  <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2 leading-relaxed">
+                    {sections.library_item.error}
                   </div>
-                  {libTypeWarning.unresolved.length > 0 && (
-                    <div className="mt-1 font-mono text-[10px] opacity-75">
-                      → {libTypeWarning.unresolved.join(", ")}
+                )}
+                {libTypeWarning && (
+                  <div className={`text-[11px] rounded-md px-3 py-2 leading-relaxed border ${libTypeWarning.severity === "error" ? "text-red-700 bg-red-50 border-red-200" : "text-amber-700 bg-amber-50 border-amber-200"}`}>
+                    <div className="font-semibold">
+                      {libTypeWarning.severity === "error" ? "✕" : "⚠"} Type: {libTypeWarning.message}
                     </div>
-                  )}
-                </div>
-              )}
-              <Section
-                title={effectiveLibAction === "create" ? "Create Library Item" : "Update Library Item"}
-                subtitle={safeStr(libPreview.title) || libItemTitle || undefined}
-                subtitleHref={libItemUrl || safeStr(libPreview.url) || undefined}
-                objectType="Library Item"
-                system="Bubble"
-                action={effectiveLibAction}
-                fields={libFields}
-                editState={libEdits}
-                onEdit={(label, value) => setLibEdits(prev => ({ ...prev, [label]: value }))}
-                sectionState={sections.library_item}
-                onPublish={() => handlePublishLibItem()}
-                currentRecord={libRecord}
-                isLoadingRecord={loadingLibRecord}
-                schemaLabels={schemaLabels}
-                bubbleOptions={bubbleOptions}
-                vectorStoreOptions={libraryVectorStoreOptions}
-                fallbackNotice={libFallbackToCreate
-                  ? "No matching record found in Bubble — a new library item will be created."
-                  : undefined}
-              />
-            </div>
+                    {libTypeWarning.unresolved.length > 0 && (
+                      <div className="mt-1 font-mono text-[10px] opacity-75">
+                        → {libTypeWarning.unresolved.join(", ")}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <Section
+                  title={effectiveLibAction === "create" ? "Create Library Item" : "Update Library Item"}
+                  subtitle={safeStr(libPreview.title) || libItemTitle || undefined}
+                  subtitleHref={libItemUrl || safeStr(libPreview.url) || undefined}
+                  objectType="Library Item"
+                  system="Bubble"
+                  action={effectiveLibAction}
+                  fields={libFields}
+                  editState={libEdits}
+                  onEdit={(label, value) => setLibEdits(prev => ({ ...prev, [label]: value }))}
+                  sectionState={sections.library_item}
+                  onPublish={() => handlePublishLibItem()}
+                  currentRecord={libRecord}
+                  isLoadingRecord={loadingLibRecord}
+                  schemaLabels={schemaLabels}
+                  bubbleOptions={bubbleOptions}
+                  vectorStoreOptions={libraryVectorStoreOptions}
+                  fallbackNotice={libFallbackToCreate
+                    ? "No matching record found in Bubble — a new library item will be created."
+                    : undefined}
+                />
+              </div>
+            )
           )}
 
-          {eventAction && (
-            <div className="space-y-1.5">
-              {sections.event.status === "error" && sections.event.error && (
-                <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2 leading-relaxed">
-                  {sections.event.error}
-                </div>
-              )}
-              <Section
-                title={effectiveEventAction === "create" ? "Create Event" : "Update Event"}
-                subtitle={safeStr(effectiveEventPreview.title) || safeStr((row as Record<string, unknown>).event_title) || undefined}
-                subtitleHref={safeStr(effectiveEventPreview.url) || safeStr((row as Record<string, unknown>).event_url) || undefined}
-                objectType="Calendar Event"
-                system="Bubble"
-                action={effectiveEventAction}
-                fields={eventFields}
-                editState={eventEdits}
-                onEdit={(label, value) => setEventEdits(prev => ({ ...prev, [label]: value }))}
-                sectionState={sections.event}
-                onPublish={() => handlePublishEvent()}
-                currentRecord={eventRecord}
-                isLoadingRecord={loadingEventRecord}
-                schemaLabels={schemaLabels}
-                bubbleOptions={bubbleOptions}
-                fallbackNotice={eventFallbackToCreate
-                  ? "No matching event found in Bubble — a new calendar event will be created."
-                  : undefined}
-              />
-            </div>
+          {eventAction && (eventDeleted
+            ? (
+              <details className="rounded-md border border-amber-200 bg-amber-50">
+                <summary className="cursor-pointer select-none px-3 py-2 text-[12px] font-medium text-amber-900 hover:bg-amber-100 rounded-md flex items-center gap-1.5">
+                  <svg className="w-3.5 h-3.5 flex-shrink-0 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9 14l-4-4 4-4M5 10h11a4 4 0 014 4v2" />
+                  </svg>
+                  Deleted calendar event
+                  <span className="text-amber-700 font-normal text-[11px]">(click to expand and restore)</span>
+                </summary>
+                <ul className="px-3 pb-2 border-t border-amber-200">
+                  <li className="flex items-center gap-2 text-[11px] text-gray-700 py-1.5">
+                    <span className="flex-1 truncate" title={safeStr(effectiveEventPreview.title) || ""}>
+                      <span className="text-[9px] font-medium bg-orange-100 text-orange-700 rounded px-1.5 py-0.5 uppercase tracking-wider mr-1.5">Event</span>
+                      {safeStr(effectiveEventPreview.title) || safeStr((row as Record<string, unknown>).event_title) || "(untitled)"}
+                    </span>
+                    <button
+                      onClick={() => setEventDeleted(false)}
+                      className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 whitespace-nowrap px-2 py-0.5 rounded hover:bg-indigo-50"
+                      title="Restore the calendar event"
+                    >
+                      ↩ Restore
+                    </button>
+                  </li>
+                </ul>
+              </details>
+            )
+            : (
+              <div className="space-y-1.5 relative">
+                {sections.event.status !== "done" && (
+                  <button
+                    onClick={() => setEventDeleted(true)}
+                    className="absolute top-2 right-2 z-10 text-gray-300 hover:text-red-500 transition-colors text-[16px] leading-none bg-white rounded-full w-5 h-5 flex items-center justify-center shadow-sm border border-gray-200"
+                    title="Remove the calendar event from this publish"
+                  >×</button>
+                )}
+                {sections.event.status === "error" && sections.event.error && (
+                  <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2 leading-relaxed">
+                    {sections.event.error}
+                  </div>
+                )}
+                <Section
+                  title={effectiveEventAction === "create" ? "Create Event" : "Update Event"}
+                  subtitle={safeStr(effectiveEventPreview.title) || safeStr((row as Record<string, unknown>).event_title) || undefined}
+                  subtitleHref={safeStr(effectiveEventPreview.url) || safeStr((row as Record<string, unknown>).event_url) || undefined}
+                  objectType="Calendar Event"
+                  system="Bubble"
+                  action={effectiveEventAction}
+                  fields={eventFields}
+                  editState={eventEdits}
+                  onEdit={(label, value) => setEventEdits(prev => ({ ...prev, [label]: value }))}
+                  sectionState={sections.event}
+                  onPublish={() => handlePublishEvent()}
+                  currentRecord={eventRecord}
+                  isLoadingRecord={loadingEventRecord}
+                  schemaLabels={schemaLabels}
+                  bubbleOptions={bubbleOptions}
+                  fallbackNotice={eventFallbackToCreate
+                    ? "No matching event found in Bubble — a new calendar event will be created."
+                    : undefined}
+                />
+              </div>
+            )
           )}
 
           {/* Standalone vector-store section — only renders when there's no Library Item card to attach to */}

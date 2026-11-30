@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { formatLongDateTime, isLongDateTimeCol } from "@/lib/format-datetime";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -458,6 +459,8 @@ function ObjectArrayList({ items, col }: { items: Record<string, unknown>[]; col
 
 function CellValue({ col, value }: { col: string; value: unknown }) {
   if (isEmpty(value)) return <span className="text-gray-400">—</span>;
+  if (isLongDateTimeCol(col) && typeof value === "string")
+    return <span className="text-xs text-gray-900 whitespace-nowrap">{formatLongDateTime(value)}</span>;
   if (typeof value === "boolean")
     return <span className="text-xs text-gray-900">{value ? "Yes" : "No"}</span>;
   if ((col.endsWith("_url") || col.includes("_url_")) && typeof value === "string" && value.startsWith("http") && value !== "N/A") {
