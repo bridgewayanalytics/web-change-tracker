@@ -61,29 +61,126 @@ Parent in italics; override written to `bubble_target_overrides.json`:
 
 ## What's left
 
-- [ ] **Pipeline code switchover.** `spike.py` still reads from `targets.json`.
-  Convert to Bubble-sourced loading via `bubble/client.py:list_all()`. Rough
-  shape:
+### 1. Pipeline code switchover (~4-6 hours work + 1-2 pipeline runs to validate)
 
-  ```python
-  # config/target_loader.py (new)
-  def load_targets() -> list[Target]:
-      orgs = bubble_client.list_all("organization", constraints=SPACE_CONSTRAINT)
-      tracked = [o for o in orgs if (o.get("URL") or "").strip()]
-      return [_bubble_org_to_target(o) for o in tracked]
-  ```
+`spike.py` still reads from `targets.json`. Converting to Bubble-sourced loading
+is the last step before Bubble becomes the single source of truth.
 
-  Extract rules (link_collector_v1, keyword_links_v1, naic_meetings_v1) stay in
-  code — standardized per group type. Add an S3 fallback cache for Bubble
-  downtime.
+**Why it's not trivial despite being ~100 LOC:** the `targets.json` format
+carries more information than the Bubble `organization` records do today. Each
+JSON entry has `id`, `label`, `org_path`, `group`, `tags`, `url`, and an
+`extract` config block. Bubble has `Name`, `URL`, `Parent`, `Level`, `Order`,
+`Space` only. The gap needs to be resolved before the switch.
 
-- [ ] **Decide on the 14 xlsx-unmatched orgs.** Primarily H Committee (3),
-  F Committee (1), and a handful of reference pages. Amnon's stated principle
-  is that Bubble should be source of truth — so if we want to track these pages,
-  they'd need corresponding Bubble orgs created. Otherwise skip.
+**Decisions required before starting:**
 
-- [ ] **Decide on the 9 URL-format conflicts** (same NAIC page, two URL
-  formats). Default: leave Bubble's modern `committees/*` URLs as-is.
+| Issue | Today (`targets.json`) | Options after switch |
+|---|---|---|
+| **Stable target IDs** | `naic.e.statutory_accounting_principles_wg` — used as S3 path prefix, DynamoDB state key, `agent_call_id` trace key, dashboard filter key. Changing it breaks data continuity. | (a) Keep targets.json just as the mapping `Bubble _id → stable target_id`. (b) Add a `tracked_id` text field on the Bubble org. (c) Derive deterministically from `Name` slug. **Recommendation: (a)** — minimal disruption, reuses existing IDs. |
+| **Extract rules per target** | Each entry declares which extractors run (link_collector_v1, keyword_links_v1, naic_meetings_v1) and their params. | (a) Standardize — all orgs get the same defaults; eliminate per-target config. (b) Add a `tracked_extract_group` enum field on Bubble; look up presets in code. **Recommendation: (b)** — explicit, lets admin edit in Bubble, three presets cover current fleet. |
+| **Fallback when Bubble is down** | Pipeline reads a local file; never fails. | Add S3 cache of the last-known-good target list; fall back if Bubble HTTPS call fails or returns zero orgs. ~20 LOC. **Required.** |
+| **Group / `org_path` / `tags`** | Rich metadata used by the WTA context block. | Derive from Bubble hierarchy (`Parent` chain + `Level`) — already resolvable without new fields. |
+
+**Proposed sketch:**
+
+```python
+# config/target_loader.py (new)
+def load_targets() -> list[Target]:
+    try:
+        orgs = bubble_client.list_all("organization", constraints=SPACE_CONSTRAINT)
+        tracked = [o for o in orgs if (o.get("URL") or "").strip()]
+        targets = [_bubble_org_to_target(o) for o in tracked]
+        _cache_to_s3(targets)                              # fallback snapshot
+        return targets
+    except BubbleUnreachable:
+        return _load_from_s3_cache()                       # last known good
+
+def _bubble_org_to_target(o):
+    stable_id = _lookup_target_id(o["_id"])                # from targets.json mapping
+    extract_rules = GROUP_PRESETS[o.get("tracked_extract_group", "working_group")]
+    return Target(
+        id=stable_id,
+        label=o["Name"],
+        url=o["URL"],
+        org_path=_derive_org_path(o),                      # walk Parent chain
+        group=_derive_group_from_level(o),                 # e.g. Level 4 WG → "working_group"
+        extract=extract_rules,
+    )
+
+GROUP_PRESETS = {
+    "working_group":    DEFAULT_PDF_AND_KEYWORDS,
+    "committee_index":  DEFAULT_PDF_AND_KEYWORDS_AND_MEETINGS,
+    "news":             NEWSROOM_PRESET,
+}
+```
+
+**Validation plan:**
+1. Deploy with `TARGET_SOURCE=bubble` env flag (defaults to `targets.json`);
+   keep both code paths side-by-side for one week.
+2. Compare outputs: each scheduled 6h run reads from both sources, logs a diff
+   to CloudWatch if the target lists disagree.
+3. After one clean week, flip the default, delete `targets.json` support.
+
+**Bubble schema addition needed before starting:** one new field on
+`organization` — `tracked_extract_group` (option set / enum): values
+`working_group`, `committee_index`, `news`, `task_force`, `subgroup`, `bureau`,
+`resource_center`. Mori / backend team owns this change.
+
+### 2. Open xlsx-unmatched orgs (deferred)
+
+Primarily H Committee (3 entries), F Committee (1), and reference pages
+(STATUTORY DEPOSIT chart, etc.). Amnon's stated principle is that Bubble should
+be source of truth — so if we want to track these pages, they'd need
+corresponding Bubble orgs created. Otherwise skip. **Not blocking the switchover**
+since none of these are in our `targets.json` today.
+
+### 3. URL-format conflicts (deferred — decision already made)
+
+9 entries where xlsx has legacy `cmte_*.htm` URLs and Bubble has modern
+`committees/*` URLs. Same NAIC page, two valid URLs (NAIC redirects). Default
+decision: leave Bubble's modern URLs. **No action needed** unless Mori / Amnon
+want to switch to legacy format.
+
+## Onboarding a new URL — comparison
+
+### Today's workflow (requires an engineer)
+
+| Step | Time | Owner |
+|---|---|---|
+| Edit `targets.json`: add `{id, label, org_path, group, tags, url, extract}` | 5 min | engineer |
+| Commit + PR + merge | 5 min | engineer |
+| `./scripts/deploy.sh` (build Docker, push ECR, terraform apply) | 5-8 min | engineer |
+| Wait for next scheduled 6h run or trigger ECS task manually | 0-6 hrs | automated |
+| Verify in CloudWatch: `[FETCH OK]` + successful extract on first diff | 5 min | engineer |
+
+### After the switchover (non-engineer can do it)
+
+| Step | Time | Owner |
+|---|---|---|
+| Add Bubble org (if new committee) via admin UI + populate `URL` field + pick `tracked_extract_group` | 1-2 min | **content team / Mori / Amnon** |
+| Wait for next scheduled 6h run | 0-6 hrs | automated |
+| Verify alerts land in dashboard | 5 min | QA |
+
+**The win is the ownership shift — not the speed.** Content team becomes
+self-sufficient on onboarding new NAIC committees. Engineering only involved
+when the new page has unusual structure.
+
+## Set-up / testing considerations when onboarding (either approach)
+
+Regardless of source, when a new URL comes in there are checks worth running:
+
+1. **URL reachability** — try fetching once from the pipeline's browser context
+   (Cloudflare can block fresh URLs; `requests` fallback may 403).
+   **Needs manual check.**
+2. **Extractor compatibility** — does the page have predictable structure
+   (NAIC committee pages do; one-off reference charts may not).
+   **5-min visual inspection.**
+3. **First-run validation** — monitor CloudWatch for `[FETCH OK]` + at least
+   one successful extraction. Suggested future improvement: a "first-run smoke
+   test" alert — any new target that fetches but produces zero diff/alerts
+   within 48h gets flagged.
+4. **Alert sanity check** — verify the WTA's org classification + chronicle
+   topic mapping on the first real page change. **Dashboard review.**
 
 ## Files in play
 

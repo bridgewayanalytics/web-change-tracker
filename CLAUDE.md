@@ -81,7 +81,7 @@ Full spec: `docs/rerun-feature.md`
 - `prompts/` — Prompt context files injected into agent user messages. `org_tree.txt` is a static fallback org hierarchy tree (dash-depth format, 140+ orgs); live data is fetched from Bubble API via `bubble/org_tree.py`
 - `infra/terraform/` — ECS Fargate, EventBridge, DynamoDB, S3, IAM
 - `tests/` — Unit/integration tests
-- `docs/` — Feature specs (rerun feature)
+- `docs/` — Feature specs (rerun feature, knowledge-base integration, Bubble targets migration — see `docs/bubble-targets-migration-status.md` for the in-progress work moving the tracked-URL list off `targets.json` and onto the Bubble `organization.URL` field)
 - `debug/` — AI debug artifacts (gitignored)
 
 ## Key entry points
