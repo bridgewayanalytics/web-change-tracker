@@ -1214,7 +1214,12 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
   // ── Manual transcript upload state ────────────────────────────────────────
   // agent_call_id -> "uploading" | "chunking" | "ready" | "error:<msg>"
   const [uploadStates, setUploadStates] = useState<Map<string, string>>(new Map());
-  // agent_call_id -> partial row overrides (for real-time chunk key updates)
+  // Per-row overrides keyed by `(agent_call_id, library_item_url)` so sibling
+  // rows (same call, different library_item_url) each hold their own optimistic
+  // state. Prevents the Mark-irrelevant / bubble_library_item_id / ingest_status
+  // write on one sibling from bleeding into the UI of the others.
+  const rowOverrideKey = (r: AlertRow): string =>
+    `${String(r.agent_call_id ?? "")}::${String(r.library_item_url ?? "")}`;
   const [rowOverrides, setRowOverrides] = useState<Map<string, Partial<AlertRow>>>(new Map());
 
   // Set of agent_call_ids with a Content Gate draft on disk. Drives the amber
@@ -1252,7 +1257,8 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
 
       await fetch(upload_url, { method: "PUT", body: file, headers: { "Content-Type": "text/plain" } });
 
-      setRowOverrides((prev) => new Map(prev).set(callId, {
+      setRowOverrides((prev) => new Map(prev).set(rowOverrideKey(row), {
+        ...(prev.get(rowOverrideKey(row)) ?? {}),
         manual_transcript_s3_key: s3_key,
         ingest_status: "pending",
       }));
@@ -1622,7 +1628,7 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
 
                 // Merge real-time row overrides (e.g. transcript_chunks_s3_key after upload)
                 const callId = String(row.agent_call_id ?? "");
-                const overrides = rowOverrides.get(callId) ?? {};
+                const overrides = rowOverrides.get(rowOverrideKey(row)) ?? {};
                 const displayRow = { ...row, ...overrides };
 
                 // ── Recording deduplication ────────────────────────────────────
@@ -1690,7 +1696,7 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                           })()}
                           {(() => {
                             const callId = String(row.agent_call_id ?? "");
-                            const overrideData = rowOverrides.get(callId) ?? {};
+                            const overrideData = rowOverrides.get(rowOverrideKey(row)) ?? {};
                             const effectiveRow = { ...row, ...overrideData };
 
                             // Never show content gate for non-applicable alert types
@@ -1768,7 +1774,7 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                           {(() => {
                             const callId = String(row.agent_call_id ?? "");
                             if (!callId) return null;
-                            const overrideData = rowOverrides.get(callId) ?? {};
+                            const overrideData = rowOverrides.get(rowOverrideKey(row)) ?? {};
                             const effectiveAlertType = String((overrideData.alert_type ?? row.alert_type) ?? "");
                             const preMarkType = String((overrideData._pre_mark_alert_type ?? row._pre_mark_alert_type) ?? "");
                             const NON_APPLICABLE_TYPES = new Set([
@@ -1777,6 +1783,12 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                               "Alert not relevant - the change was limited to removal of content",
                               "Alert not relevant",
                             ]);
+                            // Scope the patch to THIS sibling only. Without library_item_url,
+                            // the server matches every sibling sharing agent_call_id and flips
+                            // their alert_type too — group-level mark, which is not what the
+                            // user intended when they clicked a single row's button.
+                            const ovKey = rowOverrideKey(row);
+                            const libUrl = String(row.library_item_url ?? "");
                             if (NON_APPLICABLE_TYPES.has(effectiveAlertType)) {
                               if (!preMarkType) return null;
                               return (
@@ -1785,9 +1797,9 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                                     await fetch("/api/alerts/patch-row", {
                                       method: "PATCH",
                                       headers: { "Content-Type": "application/json" },
-                                      body: JSON.stringify({ agent_call_id: callId, fields: { alert_type: preMarkType, _pre_mark_alert_type: null } }),
+                                      body: JSON.stringify({ agent_call_id: callId, library_item_url: libUrl, fields: { alert_type: preMarkType, _pre_mark_alert_type: null } }),
                                     });
-                                    setRowOverrides((prev) => new Map(prev).set(callId, { ...(prev.get(callId) ?? {}), alert_type: preMarkType, _pre_mark_alert_type: null }));
+                                    setRowOverrides((prev) => new Map(prev).set(ovKey, { ...(prev.get(ovKey) ?? {}), alert_type: preMarkType, _pre_mark_alert_type: null }));
                                   }}
                                   className="text-[11px] text-gray-400 hover:text-green-600 hover:underline whitespace-nowrap text-left"
                                 >
@@ -1801,9 +1813,9 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                                   await fetch("/api/alerts/patch-row", {
                                     method: "PATCH",
                                     headers: { "Content-Type": "application/json" },
-                                    body: JSON.stringify({ agent_call_id: callId, fields: { alert_type: "Alert not relevant", _pre_mark_alert_type: effectiveAlertType } }),
+                                    body: JSON.stringify({ agent_call_id: callId, library_item_url: libUrl, fields: { alert_type: "Alert not relevant", _pre_mark_alert_type: effectiveAlertType } }),
                                   });
-                                  setRowOverrides((prev) => new Map(prev).set(callId, { ...(prev.get(callId) ?? {}), alert_type: "Alert not relevant", _pre_mark_alert_type: effectiveAlertType }));
+                                  setRowOverrides((prev) => new Map(prev).set(ovKey, { ...(prev.get(ovKey) ?? {}), alert_type: "Alert not relevant", _pre_mark_alert_type: effectiveAlertType }));
                                 }}
                                 className="text-[11px] text-gray-400 hover:text-red-500 hover:underline whitespace-nowrap text-left"
                               >
@@ -1990,8 +2002,11 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
           siblingRows={contentGateSiblings}
           onClose={() => { setContentGateRow(null); setContentGateSiblings([]); refreshDraftIds(); }}
           onFieldPatched={(fields) => {
-            const callId = String(contentGateRow.agent_call_id ?? "");
-            setRowOverrides((prev) => new Map(prev).set(callId, { ...(prev.get(callId) ?? {}), ...fields }));
+            // Overlay per-sibling: the modal only operates on the clicked row's
+            // library_item_url, so sibling rows sharing the call must not inherit
+            // this one's bubble_library_item_id / ingest_status / etc.
+            const k = rowOverrideKey(contentGateRow);
+            setRowOverrides((prev) => new Map(prev).set(k, { ...(prev.get(k) ?? {}), ...fields }));
             // Update the modal's own row reference so re-renders reflect changes
             setContentGateRow((prev) => prev ? { ...prev, ...fields } : null);
           }}

@@ -18,17 +18,17 @@ function getS3() {
   return s3;
 }
 
-// Allowed destination namespaces — canonical names per newsreel-document-upload.md.
-// Must stay in lockstep with approve-document/route.ts::ALLOWED_NAMESPACES —
-// prior `ba:*` names caused silent-success ingests that nothing searched.
+// Allowed destination namespaces — must stay in lockstep with
+// approve-document/route.ts::ALLOWED_NAMESPACES. Backend confirmed the live
+// chat config on 2026-11-30.
 const ALLOWED_NAMESPACES = new Set([
   "newsreel-generation:ART",
   "naic-proceedings",
-  "naic-guidelines",
-  "international-guidelines",
-  "rating-agency-methodologies",
-  "art-chronicles",
-  "art-newsreels",
+  "ba:NAIC Guidelines",
+  "ba:International Guidelines",
+  "ba:Rating Agencies",
+  "ba:chronicles",
+  "ba:newsreels",
 ]);
 const DEFAULT_NAMESPACE = "newsreel-generation:ART";
 

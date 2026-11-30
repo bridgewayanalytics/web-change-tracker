@@ -276,34 +276,49 @@ is folded into the Library Item card's footer as a secondary split-button:
 [Add to Library Vector Store ▼]   [Create in Bubble]
     ├─ Newsreel Generation          (default / primary — mirrors `ingest_status: "approved"`)
     ├─ NAIC Proceedings
-    ├─ Bridgeway SharePoint
-    ├─ ART State System
-    ├─ Chronicles (ba:*)             ⚠ no dedupe against Bubble-synced content
-    ├─ Newsreels (ba:*)              ⚠ "
-    ├─ NAIC Guidelines (ba:*)        ⚠ "
-    ├─ International Guidelines (ba:*)  ⚠ "
-    └─ Rating Agencies (ba:*)        ⚠ "
+    ├─ NAIC Guidelines              (ba:NAIC Guidelines)
+    ├─ International Guidelines     (ba:International Guidelines)
+    ├─ Rating Agencies              (ba:Rating Agencies)
+    ├─ ART Chronicles               (ba:chronicles)
+    └─ ART Newsreels                (ba:newsreels)
 ```
 
+Namespace values are the live pgvector collection names — the live backend
+set was confirmed on 2026-11-30 after an earlier handoff doc (shipped with
+stale names like `naic-guidelines`, `art-chronicles`) caused 400s on every
+non-Newsreel click. The spec shipped before the Nov 20 rename; the actual
+collections kept the Bubble `ba:*` prefix because they're shared Bubble-synced
+reference collections used by the web-tracking-agent and other chats too.
+`bridgeway-sharepoint` and `art-state-system` were also dropped in the same
+pass — the backend confirmed the Newsreel chat doesn't search either.
+
 - `AddToVectorStoreButton` renders the dropdown; `VECTOR_STORE_DESTINATIONS`
-  in `ContentGateModal.tsx` enumerates the full set with human labels and a
-  per-destination `disabledReason` tooltip for the `ba:*` dedup caveat.
+  in `ContentGateModal.tsx` enumerates the full set with user-facing labels.
 - Clicking a destination calls `handlePublishTranscript(namespace)` or
   `handlePublishDocument(namespace)` depending on whether the row has a
   transcript (`transcript_s3_key` + `alert_type === "New Meeting Transcript Available"`)
   or a document URL. Both route to `POST /api/ingest/approve-{transcript,document}`
   with `{ namespace }` in the body.
 - The ingest routes validate `namespace` against an `ALLOWED_NAMESPACES` set
-  mirroring the upstream contract; anything outside returns 400 locally.
+  mirroring the live backend contract; anything outside returns 400 locally.
 - Per-destination state lives in `kbIngestState: Record<namespace, SectionState>`
   on the modal. Each dropdown item renders its own `✓ Added` / `Working…` /
   `Failed` indicator — the user can send the same content to multiple KBs
   independently.
-- The row-level `ingest_status: "approved"` flag only tracks the primary
-  `newsreel-generation:ART` destination so the Alerts-table "✓ Complete" badge
-  keeps its original meaning. On modal open, `kbIngestState` is seeded with
+- **The row-level `ingest_status: "approved"` flag only tracks the primary
+  `newsreel-generation:ART` destination.** The server-side stamp in
+  `approve-document/route.ts` is gated on `namespace === "newsreel-generation:ART"`
+  so an ingest to `ba:NAIC Guidelines` succeeds but does not flip the row flag,
+  and the Alerts-table "✓ Complete" badge keeps its original meaning. Fixed
+  2026-11-30 after a doc stamped for Newsreel turned out to have actually
+  landed in `ba:NAIC Guidelines` — visible success masked a destination
+  mismatch. On modal open, `kbIngestState` is seeded with
   `{"newsreel-generation:ART": { status: "done" }}` when the row's
   `ingest_status === "approved"`.
+- **Ingested documents do not expire** (backend confirmed 2026-11-30 — only
+  user-upload-chat docs have the 14-day TTL described in the spec §7). A
+  wrong-destination push stays in the KB until the backend team deletes it.
+  Treat the dropdown as a committed write.
 
 ### Proxy via S3 (naic.org WAF bypass)
 

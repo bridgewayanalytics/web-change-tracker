@@ -15,12 +15,20 @@ function getS3() {
 }
 
 // PATCH /api/alerts/patch-row
-// Body: { agent_call_id: string, fields: Record<string, unknown> }
-// Patches arbitrary fields on alert rows matching agent_call_id.
+// Body: { agent_call_id: string, library_item_url?: string, fields: Record<string, unknown> }
+// - agent_call_id alone: patches every sibling sharing the call. Appropriate for
+//   fields that are genuinely shared across siblings (bubble_event_id, bubble_sync_status).
+// - agent_call_id + library_item_url: patches exactly the one sibling row. Required
+//   for per-row state like alert_type (Mark irrelevant / Mark relevant) and the
+//   library_item_url-scoped parts of a Content Gate publish.
 export async function PATCH(request: NextRequest) {
   try {
-    const body = await request.json() as { agent_call_id?: string; fields?: Record<string, unknown> };
-    const { agent_call_id, fields } = body;
+    const body = await request.json() as {
+      agent_call_id?: string;
+      library_item_url?: string | null;
+      fields?: Record<string, unknown>;
+    };
+    const { agent_call_id, library_item_url, fields } = body;
 
     if (!agent_call_id) {
       return NextResponse.json({ error: "agent_call_id required" }, { status: 400 });
@@ -29,9 +37,14 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: "fields object required" }, { status: 400 });
     }
 
+    const matchFields: Record<string, unknown> = { agent_call_id };
+    if (library_item_url !== undefined && library_item_url !== null) {
+      matchFields.library_item_url = library_item_url;
+    }
+
     const patched = await patchJsonlRows(
       getS3(), BUCKET, ALERTS_KEY,
-      { agent_call_id },
+      matchFields,
       fields,
     );
 

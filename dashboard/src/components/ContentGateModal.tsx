@@ -2063,17 +2063,20 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
   // When a row has both a transcript AND a document URL, the transcript is the
   // authoritative payload (it's the richer text). Each destination has independent
   // per-namespace state so a user can send the same content to several KBs.
-  // Canonical pgvector namespace values per newsreel-document-upload.md spec.
-  // These are the EXACT strings the art-newsreel-generation chat searches at
-  // query time — any other name lands the doc in an unqueried namespace.
+  // Live pgvector namespace values — confirmed by backend 2026-11-30.
+  // These are the actual collection names the ingest endpoint accepts and the
+  // art-newsreel-generation chat queries. The earlier `naic-guidelines`
+  // / `art-chronicles` naming was a stale spec doc; the real collections keep
+  // the Bubble `ba:*` prefix because they're the Bubble-synced reference
+  // collections shared across our chats (incl. web-tracking-agent).
   const VECTOR_STORE_DESTINATIONS: Array<{ value: string; label: string; disabledReason?: string }> = [
-    { value: "newsreel-generation:ART",       label: "Newsreel Generation" },
-    { value: "naic-proceedings",              label: "NAIC Proceedings" },
-    { value: "naic-guidelines",               label: "NAIC Guidelines" },
-    { value: "international-guidelines",      label: "International Guidelines" },
-    { value: "rating-agency-methodologies",   label: "Rating Agency Methodologies" },
-    { value: "art-chronicles",                label: "ART Chronicles" },
-    { value: "art-newsreels",                 label: "ART Newsreels" },
+    { value: "newsreel-generation:ART",   label: "Newsreel Generation" },
+    { value: "naic-proceedings",          label: "NAIC Proceedings" },
+    { value: "ba:NAIC Guidelines",        label: "NAIC Guidelines" },
+    { value: "ba:International Guidelines", label: "International Guidelines" },
+    { value: "ba:Rating Agencies",        label: "Rating Agencies" },
+    { value: "ba:chronicles",             label: "ART Chronicles" },
+    { value: "ba:newsreels",              label: "ART Newsreels" },
   ];
 
   const libraryVectorStoreOptions = useMemo((): VectorStoreOption[] => {

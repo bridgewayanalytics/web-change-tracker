@@ -64,19 +64,22 @@ async function proxyRemoteUrlToS3(url: string, filename: string): Promise<string
 }
 
 // POST /api/ingest/approve-document
-// Allowed destination namespaces — canonical names per newsreel-document-upload.md
-// spec. The art-newsreel-generation chat's search tool only searches these exact
-// namespace strings; sending the wrong name lands the document in a namespace
-// nothing searches (invisible success — the UI says "Added" but the chat can
-// never retrieve it). Old `ba:*` names caused exactly that bug before 2026-11-24.
+// Allowed destination namespaces — these are the names the ChatKit ingest
+// endpoint actually accepts AND the names the art-newsreel-generation chat
+// searches at query time. Backend confirmed 2026-11-30: the earlier
+// newsreel-document-upload.md §4 (naic-guidelines / art-chronicles etc.)
+// was stale (from June, corrected Nov 20). Only the names below exist as
+// real collections.
+// Dropped from the pre-11-24 list: `bridgeway-sharepoint` and `art-state-system`
+// (not searched by this chat, per backend reply on 2026-11-30).
 const ALLOWED_NAMESPACES = new Set([
   "newsreel-generation:ART",
   "naic-proceedings",
-  "naic-guidelines",
-  "international-guidelines",
-  "rating-agency-methodologies",
-  "art-chronicles",
-  "art-newsreels",
+  "ba:NAIC Guidelines",
+  "ba:International Guidelines",
+  "ba:Rating Agencies",
+  "ba:chronicles",
+  "ba:newsreels",
 ]);
 const DEFAULT_NAMESPACE = "newsreel-generation:ART";
 
@@ -165,12 +168,21 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await patchJsonlRows(
-      getS3(), BUCKET, DOC_KEY,
-      { agent_call_id, library_item_url },
-      { ingest_status: "approved" }
-    );
-    bustDocExtractionsCache();
+    // Row-level `ingest_status: "approved"` only tracks the primary
+    // newsreel-generation:ART destination so the AlertsTable "✓ Complete" badge
+    // keeps its original meaning. Non-primary destinations (ba:NAIC Guidelines,
+    // etc.) were ingesting successfully but also stamping this flag — making
+    // the UI claim the doc was in the Newsreel KB when the backend put it
+    // somewhere else entirely (bug caught 2026-11-24 on the Accident & Health
+    // row). Per-namespace state lives in kbIngestState on the modal.
+    if (namespace === "newsreel-generation:ART") {
+      await patchJsonlRows(
+        getS3(), BUCKET, DOC_KEY,
+        { agent_call_id, library_item_url },
+        { ingest_status: "approved" }
+      );
+      bustDocExtractionsCache();
+    }
 
     return NextResponse.json({
       ok: true,
