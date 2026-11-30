@@ -39,10 +39,21 @@ function ordinalSuffix(n: number): string {
 
 /** True if `col` is one of the datetime columns we want to long-format. */
 export function isLongDateTimeCol(col: string): boolean {
-  return (
+  // Explicit list — covers every schema-key variant across the two generations.
+  if (
     col === "alert_date_time" ||
+    col === "alert_date_time_et" ||
     col === "alert_datetime_et" ||
     col === "data_extraction_datetime" ||
     col === "data_extraction_date_time"
+  ) return true;
+  // Defensive fallback — any column whose name clearly denotes a date/time stamp.
+  // Deliberately excludes `event_*` columns which are user-authored strings that
+  // may not be ISO parseable ("December 14, 2026 at 10:00 AM ET").
+  return (
+    (col.endsWith("_date_time") || col.endsWith("_datetime") ||
+     col.endsWith("_date_time_et") || col.endsWith("_datetime_et")) &&
+    !col.startsWith("event_") &&
+    !col.startsWith("meeting_")
   );
 }
