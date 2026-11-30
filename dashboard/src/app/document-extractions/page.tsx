@@ -258,20 +258,15 @@ function PageContent() {
       )}
 
       {allRows.length > 0 && (
-        <>
-          <p className="text-sm text-gray-500 mb-2">
-            {rows.length}{rows.length !== allRows.length ? ` of ${allRows.length}` : ""} row{allRows.length !== 1 ? "s" : ""}
-          </p>
-          <DocExtractionsTable
-            rows={rows}
-            onAccepted={fetchData}
-            schemaVersion={schemaVersion}
-            hasQaScoreFilter={qaFilter === "__qa__"}
-            hasImperfectQaFilter={qaFilter === "__qa_imperfect__"}
-            evalRefreshTrigger={tableEvalBump}
-            pinnedCallIds={filteredCallIds}
-          />
-        </>
+        <DocExtractionsTable
+          rows={rows}
+          onAccepted={fetchData}
+          schemaVersion={schemaVersion}
+          hasQaScoreFilter={qaFilter === "__qa__"}
+          hasImperfectQaFilter={qaFilter === "__qa_imperfect__"}
+          evalRefreshTrigger={tableEvalBump}
+          pinnedCallIds={filteredCallIds}
+        />
       )}
 
     </main>

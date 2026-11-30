@@ -221,22 +221,15 @@ function AlertsPageContent() {
       )}
 
       {rows.length > 0 && (
-        <>
-          <p className="text-sm text-gray-500 mb-2">
-            {rows.length !== allRows.length
-              ? `${rows.length} of ${allRows.length} alert${allRows.length !== 1 ? "s" : ""}`
-              : `${allRows.length} alert${allRows.length !== 1 ? "s" : ""}`}
-          </p>
-          <AlertsTable
-            rows={rows}
-            onAccepted={fetchData}
-            schemaVersion={schemaVersion}
-            hasQaScoreFilter={alertType === "__qa__"}
-            hasImperfectQaFilter={alertType === "__qa_imperfect__"}
-            evalRefreshTrigger={tableEvalBump}
-            pinnedCallIds={filteredCallIds}
-          />
-        </>
+        <AlertsTable
+          rows={rows}
+          onAccepted={fetchData}
+          schemaVersion={schemaVersion}
+          hasQaScoreFilter={alertType === "__qa__"}
+          hasImperfectQaFilter={alertType === "__qa_imperfect__"}
+          evalRefreshTrigger={tableEvalBump}
+          pinnedCallIds={filteredCallIds}
+        />
       )}
 
     </main>
