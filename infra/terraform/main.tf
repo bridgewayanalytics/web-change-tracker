@@ -360,7 +360,12 @@ resource "aws_ecs_task_definition" "app" {
       { name = "CHANGELOG_PREFIX", value = "changelog/" },
       { name = "TARGETS_SOURCE", value = local.targets_s3_uri },
       { name = "TARGETS_FILE", value = "/app/targets.json" },
-      { name = "EMAIL_ENABLED", value = "false" },
+      # Gates BOTH the per-run change digest (emailer.py) AND the health
+      # alert email (health/run_tracker.py _send_email_if_needed, which
+      # only fires on yellow/red status). Flipped back to true on
+      # 2026-12-01 after the Piece 1 health cleanup removed the two false
+      # positives that previously made the health alert too noisy to trust.
+      { name = "EMAIL_ENABLED", value = "true" },
       { name = "FROM_EMAIL", value = var.email_from },
       { name = "TO_EMAILS", value = var.email_to },
       { name = "EMAIL_SUBJECT_PREFIX", value = var.email_subject_prefix },
