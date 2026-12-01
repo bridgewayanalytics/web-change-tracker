@@ -52,7 +52,9 @@ class _TargetHealth:
     __slots__ = ("target_id", "url", "fetch", "page_changed", "first_run",
                  "agent_called", "agent_ok", "pgvector_used",
                  "real_alert_count", "doc_extraction_count",
-                 "doc_attempted", "doc_failed", "doc_errors",
+                 "doc_attempted", "doc_failed",
+                 "doc_failed_fetch", "doc_failed_agent",
+                 "doc_errors",
                  "snapshot_stored", "snapshot_error",
                  "error")
 
@@ -69,6 +71,11 @@ class _TargetHealth:
         self.doc_extraction_count = 0
         self.doc_attempted = 0
         self.doc_failed = 0
+        # Sub-totals so the health flag can distinguish:
+        #   - fetch failure (403/Cloudflare/Playwright timeout → PDF unavailable)
+        #   - agent failure (PDF fetched but Step 1/Step 2 produced no rows)
+        self.doc_failed_fetch = 0
+        self.doc_failed_agent = 0
         self.doc_errors: list[str] = []
         self.snapshot_stored: bool | None = None
         self.snapshot_error: str | None = None
@@ -123,13 +130,29 @@ class RunTracker:
     def record_doc_extraction(self, target_id: str, doc_count: int) -> None:
         self._target(target_id).doc_extraction_count += doc_count
 
-    def record_doc_extraction_attempt(self, target_id: str, name: str, ok: bool, error: "str | None" = None) -> None:
+    def record_doc_extraction_attempt(self, target_id: str, name: str, ok: bool,
+                                      error: "str | None" = None,
+                                      cause: "str | None" = None) -> None:
+        """Record a document extraction attempt.
+
+        cause (optional) classifies the failure for better triage:
+          - "fetch"  → PDF couldn't be retrieved (403, Cloudflare, Playwright timeout,
+                       hallucinated URL that 404s)
+          - "agent"  → PDF retrieved, but document_agent Step 1/Step 2 produced no rows
+                       (prompt issue, structured-output rejection, N/A guard, etc.)
+        When cause is None on a failure, we don't bump either sub-counter — the
+        failure still counts toward doc_failed/doc_errors for back-compat.
+        """
         t = self._target(target_id)
         t.doc_attempted += 1
         if ok:
             t.doc_extraction_count += 1
         else:
             t.doc_failed += 1
+            if cause == "fetch":
+                t.doc_failed_fetch += 1
+            elif cause == "agent":
+                t.doc_failed_agent += 1
             if error and len(t.doc_errors) < 3:
                 t.doc_errors.append(f"{name[:50]}: {error[:120]}")
 
@@ -203,11 +226,16 @@ class RunTracker:
                 f"Agent call failures: {len(agent_failed)}/{len(agent_called)} targets failed."
             )
 
-        # pgvector completely unavailable
-        pgvector_targets = [t for t in targets if t.agent_called and t.pgvector_used is not None]
-        if pgvector_targets and all(not t.pgvector_used for t in pgvector_targets):
+        # Backend KB completely unreachable
+        # (Field name `pgvector_used` is kept for JSONL back-compat with historical
+        # health reports written under the pre-2026-11-09 pgvector-fork era; the
+        # underlying signal is "did this agent call have hosted knowledge-base
+        # access via the ChatKit /knowledge/* API?".)
+        kb_targets = [t for t in targets if t.agent_called and t.pgvector_used is not None]
+        if kb_targets and all(not t.pgvector_used for t in kb_targets):
             flags_yellow.append(
-                f"pgvector unavailable — all {len(pgvector_targets)} agent calls ran without knowledge base access."
+                f"Backend knowledge base unreachable — all {len(kb_targets)} agent calls "
+                f"ran without KB access (CHATKIT_INTERNAL_API_KEY unset, or backend /knowledge/* API down)."
             )
 
         # Zero real alerts with meaningful page changes
@@ -219,17 +247,34 @@ class RunTracker:
                 f"Possible HTML capture or agent configuration issue."
             )
 
-        # Doc extraction failures
+        # Doc extraction failures. Report fetch-side and agent-side causes
+        # separately so a glance at the flag text tells you where to look:
+        #   fetch failures  → URL hallucination / Cloudflare / Playwright timeout
+        #   agent failures  → prompt / schema / Step 2 formatter rejection
         total_doc_attempted = sum(t.doc_attempted for t in targets)
         total_doc_failed = sum(t.doc_failed for t in targets)
+        total_doc_fetch_fail = sum(t.doc_failed_fetch for t in targets)
+        total_doc_agent_fail = sum(t.doc_failed_agent for t in targets)
         if total_doc_attempted > 0 and total_doc_failed > 0:
             rate = total_doc_failed / total_doc_attempted
             sample_errors = "; ".join(
                 e for t in targets for e in t.doc_errors
             )[:200]
+            # Build a cause summary. Only include breakdown parts that are
+            # actually non-zero — keeps message compact on the common cases.
+            parts = []
+            if total_doc_fetch_fail:
+                parts.append(f"{total_doc_fetch_fail} fetch (403 / Cloudflare / bogus URL)")
+            if total_doc_agent_fail:
+                parts.append(f"{total_doc_agent_fail} agent (empty output)")
+            unclassified = total_doc_failed - total_doc_fetch_fail - total_doc_agent_fail
+            if unclassified:
+                parts.append(f"{unclassified} unclassified")
+            cause_summary = f" — causes: {', '.join(parts)}" if parts else ""
             msg = (
                 f"Doc extraction: {total_doc_failed}/{total_doc_attempted} documents failed"
-                + (f" — {sample_errors}" if sample_errors else "")
+                + cause_summary
+                + (f" — examples: {sample_errors}" if sample_errors else "")
             )
             if rate >= 0.5:
                 flags_red.append(msg)
@@ -246,10 +291,18 @@ class RunTracker:
                 f"({ids}): {sample[:120]}"
             )
 
-        # Alert email failed to send when there were real changes
-        if self._email_send_ok is False and total_real_alerts > 0:
+        # Alert email failed to send when there were real changes.
+        # Treat `_email_send_ok=False` as a failure ONLY when a specific error was
+        # recorded — a silent False with no error is the "email intentionally
+        # disabled via EMAIL_ENABLED=false" case, not a failure. Callers that
+        # skip the send entirely should pass `disabled=True` (sets _email_send_ok
+        # to None, same as "not attempted"), but the error-string guard here
+        # keeps us robust even if a caller forgets.
+        if (self._email_send_ok is False
+                and total_real_alerts > 0
+                and self._email_send_error):
             flags_yellow.append(
-                f"Alert email failed to send: {self._email_send_error or 'unknown error'}"
+                f"Alert email failed to send: {self._email_send_error}"
             )
 
         # Org tree fell back to static file — organization assignments in agent output may be stale
@@ -299,6 +352,8 @@ class RunTracker:
                 "doc_extractions_ok": sum(t.doc_extraction_count for t in targets),
                 "doc_extractions_attempted": sum(t.doc_attempted for t in targets),
                 "doc_extractions_failed": sum(t.doc_failed for t in targets),
+                "doc_extractions_failed_fetch": sum(t.doc_failed_fetch for t in targets),
+                "doc_extractions_failed_agent": sum(t.doc_failed_agent for t in targets),
                 "snapshots_failed": len([t for t in targets if t.snapshot_stored is False]),
                 "email_sent": self._email_send_ok,
                 "storage_ok": self._storage_ok,
@@ -504,11 +559,14 @@ def record_doc_extraction(*, target_id: str, doc_count: int) -> None:
         pass
 
 
-def record_doc_extraction_attempt(*, target_id: str, name: str, ok: bool, error: "str | None" = None) -> None:
+def record_doc_extraction_attempt(*, target_id: str, name: str, ok: bool,
+                                  error: "str | None" = None,
+                                  cause: "str | None" = None) -> None:
+    """Module-level helper. cause ∈ {"fetch", "agent", None} — see RunTracker.record_doc_extraction_attempt."""
     if _ACTIVE is None:
         return
     try:
-        _ACTIVE.record_doc_extraction_attempt(target_id, name, ok, error)
+        _ACTIVE.record_doc_extraction_attempt(target_id, name, ok, error=error, cause=cause)
     except Exception:
         pass
 

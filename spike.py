@@ -2021,17 +2021,36 @@ def _run_pipeline_agents(change_events: list[dict], run_id: str = "") -> None:
                         after_html=ev.get("content_html") or "",
                     )
                     log.info("document_agent: %s -> %d row(s)", name[:60], len(doc_result_list))
-                    _ht.record_doc_extraction_attempt(target_id=_target_id, name=name,
-                                                     ok=bool(doc_result_list))
+                    if doc_result_list:
+                        _ht.record_doc_extraction_attempt(target_id=_target_id, name=name, ok=True)
+                    else:
+                        # Empty-result = document_agent already logged a
+                        # WARNING with the specific reason (typically
+                        # "PDF text unavailable" from _fetch_pdf_text, which
+                        # covers 403/Cloudflare/Playwright timeout AND the
+                        # WTA URL-hallucination case where the fetched
+                        # response is a 404 HTML page). Classify as "fetch"
+                        # so the health flag surfaces the right next step.
+                        _ht.record_doc_extraction_attempt(
+                            target_id=_target_id, name=name, ok=False,
+                            cause="fetch",
+                            error="PDF text unavailable (URL 403/404/timeout or hallucinated URL — see document_agent warning above)",
+                        )
                     for doc_result in doc_result_list:
                         doc_results.append({"item": item, "extraction": doc_result})
                         relevance = doc_result.get("newsreel_relevance")
                         if isinstance(relevance, dict) and relevance.get("status") == "Yes":
                             doc_result["ingest_status"] = "pending"
                 except Exception as _doc_exc:
+                    # Exception = agent-side crash (OpenAI 5xx, schema
+                    # rejection, event-loop issue, Step 2 formatter error,
+                    # etc.). The PDF was almost certainly fetched OK.
                     log.error("document_agent: extraction failed for '%s': %s", name[:60], _doc_exc)
-                    _ht.record_doc_extraction_attempt(target_id=_target_id, name=name,
-                                                     ok=False, error=str(_doc_exc)[:150])
+                    _ht.record_doc_extraction_attempt(
+                        target_id=_target_id, name=name, ok=False,
+                        cause="agent",
+                        error=str(_doc_exc)[:150],
+                    )
         if doc_results:
             ev["__doc_extraction"] = doc_results
         _ht.record_doc_extraction(target_id=ev.get("target_id", ev.get("url", "")),
@@ -3711,20 +3730,39 @@ def main() -> None:
     ]
     targets_changed = len(events_with_meaningful_changes)
     if targets_changed > 0:
-        from emailer import send_report
+        from emailer import send_report, EMAIL_ENABLED as _EMAIL_ENABLED
 
-        if LAST_EMAIL_REPORT_FILE.exists():
-            email_body = LAST_EMAIL_REPORT_FILE.read_text(encoding="utf-8")
-            log.info("Email body source: last_email_report.txt")
+        # Only interact with the health tracker when the email send is actually
+        # attempted. If EMAIL_ENABLED is false the pipeline deliberately skips
+        # the SES call — we must not report that as "email failed", which
+        # previously created a noisy false-positive flag in every health report
+        # (as of 2026-12-01 health cleanup).
+        if _EMAIL_ENABLED:
+            if LAST_EMAIL_REPORT_FILE.exists():
+                email_body = LAST_EMAIL_REPORT_FILE.read_text(encoding="utf-8")
+                log.info("Email body source: last_email_report.txt")
+            else:
+                email_body = REPORT_FILE.read_text(encoding="utf-8")
+                log.info("Email body source: last_report.txt")
+            try:
+                any_sent = send_report(email_body, targets_changed)
+                if any_sent:
+                    _ht.record_email_send(ok=True)
+                else:
+                    # EMAIL_ENABLED was true but send_report returned False —
+                    # misconfiguration (missing FROM_EMAIL/TO_EMAILS) or every
+                    # recipient was rejected by SES. The emailer prints the
+                    # specific reason; surface a generic flag here.
+                    _ht.record_email_send(
+                        ok=False,
+                        error="send_report returned False — SES rejected all recipients or FROM_EMAIL/TO_EMAILS missing",
+                    )
+            except Exception as _email_exc:
+                log.warning("send_report failed: %s", _email_exc)
+                _ht.record_email_send(ok=False, error=str(_email_exc)[:200])
         else:
-            email_body = REPORT_FILE.read_text(encoding="utf-8")
-            log.info("Email body source: last_report.txt")
-        try:
-            any_sent = send_report(email_body, targets_changed)
-            _ht.record_email_send(ok=bool(any_sent))
-        except Exception as _email_exc:
-            log.warning("send_report failed: %s", _email_exc)
-            _ht.record_email_send(ok=False, error=str(_email_exc)[:200])
+            log.info("Email disabled (EMAIL_ENABLED=false); skipping SES send for %d targets_changed",
+                     targets_changed)
 
     if os.environ.get("CHANGELOG_BUCKET", "").strip():
         from storage.changelog_s3 import append_change_events as s3_append
