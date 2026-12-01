@@ -1889,10 +1889,17 @@ def _run_pipeline_agents(change_events: list[dict], run_id: str = "") -> None:
     )
 
     import health.run_tracker as _ht
-    _pgvector_available = (
-        os.environ.get("PGVECTOR_ENABLED", "").strip().lower() in ("1", "true", "yes")
-        and bool(os.environ.get("DATABASE_IP", "").strip())
-    )
+    # Name kept for historical compatibility with run_tracker's field. The
+    # underlying signal is "did this agent call have hosted knowledge-base
+    # access?" — which post-2026-11-09 is gated on CHATKIT_INTERNAL_API_KEY,
+    # not the legacy DATABASE_IP / PGVECTOR_ENABLED env vars (those were
+    # deleted from the task definition during the backend-API migration).
+    # The agent-side _pgvector_enabled() in bubble/*.py + eval/*.py all gate
+    # on CHATKIT_INTERNAL_API_KEY; this flag now mirrors them, so the
+    # "pgvector unavailable" health flag only fires when the backend KB is
+    # genuinely unreachable (no API key, or every agent call falls through
+    # to the degraded direct-API path).
+    _pgvector_available = bool(os.environ.get("CHATKIT_INTERNAL_API_KEY", "").strip())
 
     # When PAGE_CHANGE_AGENT_ENABLED, run LLM agent on each changed event and
     # merge agent-extracted by_type data into the change event before payload building.
