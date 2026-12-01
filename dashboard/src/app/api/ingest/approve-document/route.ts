@@ -97,7 +97,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: `unknown namespace: ${namespace}` }, { status: 400 });
     }
 
-    // Find the row to get library_item_title and manual_doc_s3_key
+    // Find the sibling row to get library_item_title and manual_doc_s3_key.
+    // MUST match on both agent_call_id AND library_item_url — matching only on
+    // call_id grabs the first sibling (which may be a completely different
+    // document than the one the user clicked). Caused 2026-12-01 bug where
+    // every doc in call 637696a9 got sent to the backend with the title of
+    // the first sibling ("2025 Accident & Health"), so P/C and Life files
+    // ended up indexed under the wrong title.
     const resp = await getS3().send(new GetObjectCommand({ Bucket: BUCKET, Key: DOC_KEY }));
     const text = (await resp.Body?.transformToString()) ?? "";
     let library_item_title = "";
@@ -107,7 +113,7 @@ export async function POST(request: NextRequest) {
       if (!trimmed) continue;
       try {
         const row = JSON.parse(trimmed) as Record<string, unknown>;
-        if (row.agent_call_id === agent_call_id) {
+        if (row.agent_call_id === agent_call_id && row.library_item_url === library_item_url) {
           library_item_title = String(row.library_item_title ?? "");
           manual_doc_s3_key = String(row.manual_doc_s3_key ?? "");
           break;
