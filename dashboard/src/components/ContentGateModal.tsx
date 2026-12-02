@@ -244,7 +244,15 @@ function splitChronicleTopic(raw: unknown): string[] {
 // kept duplicated because that module is server-only (reads `process.env`).
 function normalizeTopicKey(raw: unknown): string {
   if (raw == null) return "";
-  return String(raw).replace(/\s+/g, " ").trim().toLowerCase();
+  return String(raw)
+    // Coalesce every dash variant (en-dash, em-dash, figure dash, horizontal bar,
+    // non-breaking hyphen, minus sign) to ASCII hyphen. Agents emit en-dash
+    // ("Principles–Based") where Bubble stores ASCII hyphen ("Principle-Based")
+    // — previously every probe failed on the character mismatch alone.
+    .replace(/[‐‑‒–—―−]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
 }
 
 // Mirrors `lookupTopicWithArticle` in `lib/bubble-sync-eidarix.ts`. Agents
@@ -285,6 +293,16 @@ function lookupTopicWithArticle<T>(nameMap: Map<string, T>, rawName: string): T 
   for (const sep of separators) {
     const candidates = Array.from(nameMap.entries()).filter(([k]) => base.startsWith(k + sep));
     if (candidates.length === 1) return candidates[0][1];
+  }
+  // First-word plural-strip probe — agent sometimes pluralises the first word
+  // (e.g. "Principles-Based Bond Definition…" vs Bubble's "Principle-Based
+  // Bond Definition…"). Strip one trailing 's' from the first word if length ≥ 5.
+  const firstWordEnd = base.search(/[^a-z]/);
+  const firstWord = firstWordEnd > 0 ? base.slice(0, firstWordEnd) : base;
+  if (firstWord.length >= 5 && firstWord.endsWith("s")) {
+    const stripped = firstWord.slice(0, -1) + base.slice(firstWord.length);
+    const found = nameMap.get(stripped);
+    if (found !== undefined) return found;
   }
   return undefined;
 }

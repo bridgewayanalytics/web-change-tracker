@@ -681,7 +681,15 @@ export function splitTopicNames(raw: unknown): string[] {
 // the source string.
 export function normalizeTopicKey(raw: unknown): string {
   if (raw == null) return "";
-  return String(raw).replace(/\s+/g, " ").trim().toLowerCase();
+  return String(raw)
+    // Coalesce every dash variant the agent might emit (en-dash, em-dash, figure
+    // dash, horizontal bar, non-breaking hyphen, minus sign) to the ASCII
+    // hyphen Bubble actually stores. Agents producing "Principles–Based" (en-dash)
+    // against Bubble's "Principle-Based" previously failed every probe.
+    .replace(/[‐‑‒–—―−]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
 }
 
 // Leading-article-tolerant topic lookup. Agents occasionally prepend "The " to
@@ -739,6 +747,18 @@ export function lookupTopicWithArticle<T>(
   for (const sep of separators) {
     const candidates = Array.from(nameMap.entries()).filter(([k]) => base.startsWith(k + sep));
     if (candidates.length === 1) return candidates[0][1];
+  }
+  // 7. First-word plural-strip probe — agent sometimes pluralises the first
+  // word of a topic (e.g. "Principles-Based Bond Definition…" vs Bubble's
+  // "Principle-Based Bond Definition…"). Strip a trailing 's' from the first
+  // word if it's at least 5 chars (so "us", "as", "is", "has" don't match).
+  // Only tries once, and only on an exact-map hit — so it can't over-match.
+  const firstWordEnd = base.search(/[^a-z]/);
+  const firstWord = firstWordEnd > 0 ? base.slice(0, firstWordEnd) : base;
+  if (firstWord.length >= 5 && firstWord.endsWith("s")) {
+    const stripped = firstWord.slice(0, -1) + base.slice(firstWord.length);
+    const found = nameMap.get(stripped);
+    if (found !== undefined) return found;
   }
   return undefined;
 }
