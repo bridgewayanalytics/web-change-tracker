@@ -97,17 +97,18 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: `unknown namespace: ${namespace}` }, { status: 400 });
     }
 
-    // Find the sibling row to get library_item_title and manual_doc_s3_key.
-    // MUST match on both agent_call_id AND library_item_url — matching only on
-    // call_id grabs the first sibling (which may be a completely different
-    // document than the one the user clicked). Caused 2026-12-01 bug where
-    // every doc in call 637696a9 got sent to the backend with the title of
-    // the first sibling ("2025 Accident & Health"), so P/C and Life files
-    // ended up indexed under the wrong title.
+    // Find the sibling row to get library_item_title, manual_doc_s3_key, and the
+    // existing `namespace_ingests` dict (so we can merge, not clobber, when the
+    // same row has been pushed to multiple destinations). MUST match on both
+    // agent_call_id AND library_item_url — matching only on call_id grabs the
+    // first sibling (which may be a completely different document than the one
+    // the user clicked). Caused 2026-12-01 bug where every doc in call 637696a9
+    // got sent to the backend with the title of the first sibling.
     const resp = await getS3().send(new GetObjectCommand({ Bucket: BUCKET, Key: DOC_KEY }));
     const text = (await resp.Body?.transformToString()) ?? "";
     let library_item_title = "";
     let manual_doc_s3_key = "";
+    let current_namespace_ingests: Record<string, unknown> = {};
     for (const line of text.split("\n")) {
       const trimmed = line.trim();
       if (!trimmed) continue;
@@ -116,6 +117,10 @@ export async function POST(request: NextRequest) {
         if (row.agent_call_id === agent_call_id && row.library_item_url === library_item_url) {
           library_item_title = String(row.library_item_title ?? "");
           manual_doc_s3_key = String(row.manual_doc_s3_key ?? "");
+          const ni = row.namespace_ingests;
+          if (ni && typeof ni === "object" && !Array.isArray(ni)) {
+            current_namespace_ingests = ni as Record<string, unknown>;
+          }
           break;
         }
       } catch { continue; }
@@ -200,15 +205,25 @@ export async function POST(request: NextRequest) {
       }),
     );
 
-    // Row-level `ingest_status: "approved"` tracks the primary
-    // newsreel-generation:ART destination. Skip on duplicate (the content lives
-    // somewhere else, not in Newsreel) and on non-primary namespaces (so the
-    // Alerts-table "✓ Complete" badge keeps its original meaning).
-    if (namespace === "newsreel-generation:ART" && !isDuplicate) {
+    // Stamp per-namespace ingest history on the row so the modal can re-seed
+    // the dropdown's ✓ Added indicator on close/reopen for non-primary
+    // destinations (NAIC Guidelines etc.). `ingest_status: "approved"` still
+    // only tracks the primary newsreel-generation:ART destination so the
+    // AlertsTable "✓ Complete" badge keeps its original meaning. Both skipped
+    // on duplicate (backend left the content in another namespace).
+    if (!isDuplicate) {
+      const next_namespace_ingests: Record<string, unknown> = { ...current_namespace_ingests };
+      next_namespace_ingests[namespace] = {
+        document_id: ingestBody.document_id ?? null,
+        ingested_at: new Date().toISOString(),
+        status: ingestStatus, // "processing" or "ready"
+      };
+      const patchFields: Record<string, unknown> = { namespace_ingests: next_namespace_ingests };
+      if (namespace === "newsreel-generation:ART") patchFields.ingest_status = "approved";
       await patchJsonlRows(
         getS3(), BUCKET, DOC_KEY,
         { agent_call_id, library_item_url },
-        { ingest_status: "approved" }
+        patchFields,
       );
       bustDocExtractionsCache();
     }

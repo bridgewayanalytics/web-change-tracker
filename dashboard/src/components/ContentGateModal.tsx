@@ -1653,10 +1653,25 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
           filtered = allRows;
         }
         setDocExtractionRows(filtered);
-        // Seed the primary-newsreel kb state if a doc extraction row says it was already
-        // approved for ingest — mirrors the row-level `ingest_status: "approved"` flag.
-        if (filtered.some(r => r.ingest_status === "approved")) {
-          setKbIngestState(prev => ({ ...prev, "newsreel-generation:ART": { status: "done" } }));
+        // Seed per-namespace kb state from the doc-extraction row(s). approve-document
+        // stamps `namespace_ingests: {<ns>: {document_id, ingested_at, status}}` on
+        // every non-duplicate success, so the dropdown's ✓ Added markers survive
+        // close/reopen. Fall back to the legacy `ingest_status === "approved"` flag
+        // for rows written before namespace_ingests existed.
+        const seeded: Record<string, SectionState> = {};
+        for (const dr of filtered) {
+          const ni = dr.namespace_ingests;
+          if (ni && typeof ni === "object" && !Array.isArray(ni)) {
+            for (const ns of Object.keys(ni as Record<string, unknown>)) {
+              seeded[ns] = { status: "done" };
+            }
+          }
+          if (dr.ingest_status === "approved" && !seeded["newsreel-generation:ART"]) {
+            seeded["newsreel-generation:ART"] = { status: "done" };
+          }
+        }
+        if (Object.keys(seeded).length > 0) {
+          setKbIngestState(prev => ({ ...seeded, ...prev }));
         }
       })
       .catch(() => {});
@@ -2041,14 +2056,26 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
 
   // KB ingest state keyed by namespace — one ingest can go to multiple destinations
   // independently (e.g., same document into "newsreel-generation:ART" and
-  // "naic-proceedings"), each with its own done/working/failed indicator. Seed the
-  // primary newsreel entry from the row's `ingest_status` flag so previously-approved
-  // rows render the ✓ Added marker without re-firing the ingest.
-  const [kbIngestState, setKbIngestState] = useState<Record<string, SectionState>>(() => ({
-    ...(row.ingest_status === "approved"
-      ? { "newsreel-generation:ART": { status: "done" as SectionStatus } }
-      : {}),
-  }));
+  // "naic-proceedings"), each with its own done/working/failed indicator. Seed on
+  // mount from (1) the row's `ingest_status` flag (legacy primary-newsreel marker)
+  // and (2) the row's `namespace_ingests` dict (per-destination history stamped by
+  // approve-document/approve-transcript on every non-duplicate success). That's
+  // what lets "✓ Added" persist on, say, "NAIC Guidelines" across modal close /
+  // reopen — before this landed, only the Newsreel marker survived.
+  const seedKbState = React.useCallback((): Record<string, SectionState> => {
+    const seeded: Record<string, SectionState> = {};
+    const ni = (row as Record<string, unknown>).namespace_ingests;
+    if (ni && typeof ni === "object" && !Array.isArray(ni)) {
+      for (const ns of Object.keys(ni as Record<string, unknown>)) {
+        seeded[ns] = { status: "done" };
+      }
+    }
+    if (row.ingest_status === "approved" && !seeded["newsreel-generation:ART"]) {
+      seeded["newsreel-generation:ART"] = { status: "done" };
+    }
+    return seeded;
+  }, [row]);
+  const [kbIngestState, setKbIngestState] = useState<Record<string, SectionState>>(seedKbState);
   function setKbState(namespace: string, next: Partial<SectionState> & { status: SectionStatus }) {
     setKbIngestState(prev => ({ ...prev, [namespace]: next }));
   }

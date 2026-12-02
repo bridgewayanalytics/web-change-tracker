@@ -48,10 +48,12 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: `unknown namespace: ${namespace}` }, { status: 400 });
     }
 
-    // Find the row to get transcript_s3_key
+    // Find the row to get transcript_s3_key AND the existing namespace_ingests
+    // dict so a multi-destination push doesn't clobber prior stamps.
     const resp = await getS3().send(new GetObjectCommand({ Bucket: BUCKET, Key: ALERTS_KEY }));
     const text = (await resp.Body?.transformToString()) ?? "";
     let transcript_s3_key: string | null = null;
+    let current_namespace_ingests: Record<string, unknown> = {};
     for (const line of text.split("\n")) {
       const trimmed = line.trim();
       if (!trimmed) continue;
@@ -62,6 +64,10 @@ export async function POST(request: NextRequest) {
             (row.transcript_s3_key as string) ||
             (row.manual_transcript_s3_key as string) ||
             null;
+          const ni = row.namespace_ingests;
+          if (ni && typeof ni === "object" && !Array.isArray(ni)) {
+            current_namespace_ingests = ni as Record<string, unknown>;
+          }
           break;
         }
       } catch { continue; }
@@ -125,8 +131,16 @@ export async function POST(request: NextRequest) {
       }),
     );
 
-    if (namespace === "newsreel-generation:ART" && !isDuplicate) {
-      await patchJsonlRows(getS3(), BUCKET, ALERTS_KEY, { agent_call_id }, { ingest_status: "approved" });
+    if (!isDuplicate) {
+      const next_namespace_ingests: Record<string, unknown> = { ...current_namespace_ingests };
+      next_namespace_ingests[namespace] = {
+        document_id: ingestBody.document_id ?? null,
+        ingested_at: new Date().toISOString(),
+        status: ingestStatus,
+      };
+      const patchFields: Record<string, unknown> = { namespace_ingests: next_namespace_ingests };
+      if (namespace === "newsreel-generation:ART") patchFields.ingest_status = "approved";
+      await patchJsonlRows(getS3(), BUCKET, ALERTS_KEY, { agent_call_id }, patchFields);
       bustAlertsCache();
     }
 
