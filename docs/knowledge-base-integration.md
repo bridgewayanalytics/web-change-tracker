@@ -100,18 +100,36 @@ so the agent still has link metadata.
 3. `ingest_document(doc_uuid, filename, pdf_text, "text/plain", ttl_hours=24*30)`.
 4. If `status != "cached"`: `wait_until_ready(doc_uuid)`.
 5. `src = document_text(doc_uuid)` — fetches the stitched source text
-   (sliding-window overlaps removed). **Inline `src["text"]`** in user_content
-   under `=== SOURCE DOCUMENT ===`.
+   (sliding-window overlaps removed). **Size-tiered inlining per Biraj §103:**
+   - If `len(src["text"]) <= _INLINE_CHAR_LIMIT` (**240,000 chars ≈ 60k tokens**):
+     inline the whole body in `user_content` under `=== SOURCE DOCUMENT ===`.
+     Agent gets one tool, `search_knowledge_base`.
+   - If `len(src["text"]) > _INLINE_CHAR_LIMIT`: inline the first 240,000
+     chars under `=== SOURCE DOCUMENT ===`, append a
+     `[SOURCE TRUNCATED AT 240,000 CHARS — N chars remain. Use search_source_document to retrieve them.]`
+     marker, and capture `oversized_source_document_id = src["document_id"]`.
+     Agent gets **two** tools: `search_knowledge_base` (reference namespaces +
+     page snapshots) and `search_source_document(query)` which calls
+     `backend_search(query, [], document_id=X, limit=10, trace_id=agent_call_id)`
+     — scopes `/knowledge/search` to the source PDF alone.
+   - The 240k threshold is sized so that inlined source + alert context +
+     system prompt + conversation + ~10 reference chunks still fit comfortably
+     under OpenAI's 10,485,760-char Responses-API input ceiling. Raising it
+     requires re-measuring against that limit; don't bump it blindly.
 6. `page_ns = ingest_page_snapshots(agent_call_id, before_html, after_html)`
    returns up to two `page-snapshot:<uuid>` namespaces (deterministic
    `(acid, side)` uuid, 30-day TTL). HTML is NOT inlined.
 7. `reference_namespaces = (config_namespaces − {document-extraction:*,
-   page-snapshot:*}) + page_ns`. Source namespace stays filtered out
-   (source is inlined); page-snapshot namespaces from THIS call added back.
-8. Agents SDK runs with one tool (`search_knowledge_base`) that calls
-   `search(query, reference_namespaces, trace_id=agent_call_id)`. No
-   `document_id` passed (would scope every search to the source PDF and
-   silently block reference namespaces).
+   page-snapshot:*}) + page_ns`. Source namespace stays filtered out of
+   `search_knowledge_base`; the oversized case gets a separate tool
+   (`search_source_document`) scoped by `document_id` so references and
+   source searches don't compete in a single tool's result window.
+8. Agents SDK runs with the tool set from step 5.
+   `search_knowledge_base(query)` calls
+   `search(query, reference_namespaces, trace_id=agent_call_id)` with no
+   `document_id`. `search_source_document(query)` (if wired) calls
+   `search(query, [], document_id=oversized_source_document_id, limit=10,
+   trace_id=agent_call_id)`.
 9. Step 2: `chat_json()` reformats the free-text to match the DynamoDB
    `output_json_schema`.
 
