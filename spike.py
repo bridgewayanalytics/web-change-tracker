@@ -2044,14 +2044,28 @@ def _run_pipeline_agents(change_events: list[dict], run_id: str = "") -> None:
                         if isinstance(relevance, dict) and relevance.get("status") == "Yes":
                             doc_result["ingest_status"] = "pending"
                 except Exception as _doc_exc:
-                    # Exception = agent-side crash (OpenAI 5xx, schema
-                    # rejection, event-loop issue, Step 2 formatter error,
-                    # etc.). The PDF was almost certainly fetched OK.
-                    log.error("document_agent: extraction failed for '%s': %s", name[:60], _doc_exc)
+                    # Classify the exception. "input too long" / "string too
+                    # long" errors from OpenAI's API mean the source document
+                    # blew past the 10 MB input limit — spec-compliant fix
+                    # (search_source_document for the tail) landed in
+                    # document_agent but very large docs can still exceed
+                    # the inlined-portion cap under rare edge cases.
+                    _err_str = str(_doc_exc)
+                    _err_low = _err_str.lower()
+                    if "string too long" in _err_low or "input too long" in _err_low or "context length" in _err_low:
+                        _cause = "size"
+                    else:
+                        # Default: agent-side crash (OpenAI 5xx, schema
+                        # rejection, event-loop issue, Step 2 formatter
+                        # error, etc.). The PDF was almost certainly
+                        # fetched OK.
+                        _cause = "agent"
+                    log.error("document_agent: extraction failed for '%s' (cause=%s): %s",
+                              name[:60], _cause, _doc_exc)
                     _ht.record_doc_extraction_attempt(
                         target_id=_target_id, name=name, ok=False,
-                        cause="agent",
-                        error=str(_doc_exc)[:150],
+                        cause=_cause,
+                        error=_err_str[:150],
                         url=url, row_id=_row_id,
                     )
         if doc_results:

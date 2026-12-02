@@ -53,7 +53,7 @@ class _TargetHealth:
                  "agent_called", "agent_ok", "pgvector_used",
                  "real_alert_count", "doc_extraction_count",
                  "doc_attempted", "doc_failed",
-                 "doc_failed_fetch", "doc_failed_agent",
+                 "doc_failed_fetch", "doc_failed_agent", "doc_failed_size",
                  "doc_errors",
                  "snapshot_stored", "snapshot_error",
                  "error")
@@ -74,8 +74,11 @@ class _TargetHealth:
         # Sub-totals so the health flag can distinguish:
         #   - fetch failure (403/Cloudflare/Playwright timeout → PDF unavailable)
         #   - agent failure (PDF fetched but Step 1/Step 2 produced no rows)
+        #   - size failure  (PDF too large for OpenAI input limit, even after
+        #                    inline-first-pages truncation per spec line 103)
         self.doc_failed_fetch = 0
         self.doc_failed_agent = 0
+        self.doc_failed_size = 0
         self.doc_errors: list[str] = []
         self.snapshot_stored: bool | None = None
         self.snapshot_error: str | None = None
@@ -159,6 +162,8 @@ class RunTracker:
                 t.doc_failed_fetch += 1
             elif cause == "agent":
                 t.doc_failed_agent += 1
+            elif cause == "size":
+                t.doc_failed_size += 1
             if len(t.doc_errors) < 3:
                 detail = {"name": name[:60], "cause": cause, "error": (error or "")[:160]}
                 if url:    detail["url"] = url
@@ -264,6 +269,7 @@ class RunTracker:
         total_doc_failed = sum(t.doc_failed for t in targets)
         total_doc_fetch_fail = sum(t.doc_failed_fetch for t in targets)
         total_doc_agent_fail = sum(t.doc_failed_agent for t in targets)
+        total_doc_size_fail  = sum(t.doc_failed_size for t in targets)
         if total_doc_attempted > 0 and total_doc_failed > 0:
             rate = total_doc_failed / total_doc_attempted
             # Flatten the per-target dicts into one compact "name: error" sample
@@ -279,8 +285,10 @@ class RunTracker:
             if total_doc_fetch_fail:
                 parts.append(f"{total_doc_fetch_fail} fetch (403 / Cloudflare / bogus URL)")
             if total_doc_agent_fail:
-                parts.append(f"{total_doc_agent_fail} agent (empty output)")
-            unclassified = total_doc_failed - total_doc_fetch_fail - total_doc_agent_fail
+                parts.append(f"{total_doc_agent_fail} agent (empty output or API error)")
+            if total_doc_size_fail:
+                parts.append(f"{total_doc_size_fail} size (source > OpenAI 10 MB input limit)")
+            unclassified = total_doc_failed - total_doc_fetch_fail - total_doc_agent_fail - total_doc_size_fail
             if unclassified:
                 parts.append(f"{unclassified} unclassified")
             cause_summary = f" — causes: {', '.join(parts)}" if parts else ""
@@ -367,6 +375,7 @@ class RunTracker:
                 "doc_extractions_failed": sum(t.doc_failed for t in targets),
                 "doc_extractions_failed_fetch": sum(t.doc_failed_fetch for t in targets),
                 "doc_extractions_failed_agent": sum(t.doc_failed_agent for t in targets),
+                "doc_extractions_failed_size":  sum(t.doc_failed_size for t in targets),
                 "snapshots_failed": len([t for t in targets if t.snapshot_stored is False]),
                 "email_sent": self._email_send_ok,
                 "storage_ok": self._storage_ok,

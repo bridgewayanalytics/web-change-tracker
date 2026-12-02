@@ -167,6 +167,7 @@ async def _run_with_pgvector(
     json_schema_name: str = "document_extraction",
     json_schema_strict: bool = True,
     trace_id: str | None = None,
+    oversized_source_document_id: int | None = None,
 ) -> dict:
     """
     Two-step extraction:
@@ -183,6 +184,13 @@ async def _run_with_pgvector(
     reference_namespaces must NOT include any document-extraction:* namespaces
     for the source document — it's inlined. It MAY include page-snapshot:*
     namespaces for the before/after HTML.
+
+    oversized_source_document_id: when the caller detected the source was too
+    large to fully inline (>~60k tokens per Biraj's spec line 103), they
+    truncated the inlined copy and pass the backend's document_id here. We
+    wire up a second tool, search_source_document(query), that scopes a
+    backend search to just that one document — so the agent can retrieve
+    the tail that didn't fit in the prompt.
     """
     from agents import Agent, Runner, ModelSettings, function_tool
     from agents.model_settings import Reasoning
@@ -264,10 +272,59 @@ async def _run_with_pgvector(
             lines.append("")
         return "\n".join(lines).rstrip()
 
+    # Wire a second tool ONLY when the caller truncated an oversized source
+    # document. Per Biraj's spec (line 103): "Above ~60k tokens, inline the
+    # first pages and use `search(…, document_id=source['document_id'])` for
+    # the rest." The additional tool is scoped to just this one document, so
+    # it never competes with the reference-collection searches.
+    agent_tools = [search_knowledge_base]
+    if oversized_source_document_id is not None:
+        @function_tool
+        async def search_source_document(query: str) -> str:
+            """Search inside the TRUNCATED source document.
+
+            The source document inlined in your prompt was too large to fit
+            whole; only the first pages are above. Use this tool to retrieve
+            specific sections from the rest of the document — call it with
+            the exact phrase or heading you need. Scoped to this one source
+            document only; no reference collections, no HTML snapshots.
+            Returns ranked hits with page numbers and the chunk content."""
+            try:
+                resp = backend_search(
+                    query,
+                    [],  # empty namespaces — document_id scoping is exact-leg
+                    document_id=oversized_source_document_id,
+                    limit=10,
+                    trace_id=trace_id,
+                )
+            except Exception as e:
+                log.warning("search_source_document backend error: %s", e)
+                return f"(search failed: {e})"
+            results = resp.get("results") or []
+            _q_short = (query or "").replace("\n", " ")[:200]
+            log.info(
+                "search_source_document[document_agent] trace=%s doc_id=%s query=%r hits=%d",
+                str(trace_id)[:20] if trace_id else "-",
+                oversized_source_document_id,
+                _q_short,
+                len(results),
+            )
+            if not results:
+                return "No matching content found in the source document."
+            lines = []
+            for i, r in enumerate(results, start=1):
+                page_lo = r.get("page_no"); page_hi = r.get("page_end")
+                pages = f" pp.{page_lo}-{page_hi}" if page_lo and page_hi else (f" p.{page_lo}" if page_lo else "")
+                header = f"[{i}]{pages}"
+                content = str(r.get("content") or "").strip()
+                lines.append(header); lines.append(content); lines.append("")
+            return "\n".join(lines).rstrip()
+        agent_tools.append(search_source_document)
+
     agent = Agent(
         name=_CHAT_ID,
         instructions=system_prompt,
-        tools=[search_knowledge_base],
+        tools=agent_tools,
         model=model,
         model_settings=ModelSettings(
             reasoning=Reasoning(effort=reasoning_effort),
@@ -1005,7 +1062,17 @@ def extract_document_data(
         # a cached document; fetch the stitched text (sliding-window overlap
         # removed for text/plain, page markers for PDFs) and inline it so the
         # agent extracts fields directly without retrieval ranking in the way.
+        # Source-inline strategy with size threshold per Biraj's spec line 103:
+        #   "Above ~60k tokens, inline the first pages and use search(…,
+        #   document_id=source['document_id']) for the rest."
+        # 60k tokens @ ~4 chars/token ≈ 240k chars. Keep a safety margin below
+        # OpenAI's 10 MB input hard cap (~2.5M tokens). When the source is
+        # oversized we inline the first _INLINE_CHAR_LIMIT chars + enable the
+        # search_source_document tool wired in _run_with_pgvector, so the
+        # agent can retrieve the tail on demand.
+        _INLINE_CHAR_LIMIT = 240_000
         source_text_added = False
+        oversized_source_document_id: int | None = None
         if document_url and document_url.strip() and pdf_text:
             try:
                 from bubble.doc_extraction_ingest import (
@@ -1025,18 +1092,43 @@ def extract_document_data(
                     wait_until_ready(doc_uuid)
                 src = document_text(doc_uuid)
                 src_body = (src.get("text") or "").strip()
+                src_total_chars = len(src_body)
                 if src_body:
-                    user_content += (
-                        f"\n\n=== SOURCE DOCUMENT — {src.get('title') or document_name} ===\n"
-                        f"(This is the complete, authoritative source text. "
-                        f"Do NOT search for its contents — extract fields directly from this text.)\n"
-                        f"{src_body}"
-                    )
-                    source_text_added = True
-                    log.info(
-                        "document_agent: inlined source document chars=%s chunks=%s",
-                        src.get("char_count"), src.get("chunk_count"),
-                    )
+                    if src_total_chars > _INLINE_CHAR_LIMIT:
+                        # Truncate + enable the document-scoped search tool.
+                        inlined = src_body[:_INLINE_CHAR_LIMIT]
+                        oversized_source_document_id = src.get("document_id")
+                        user_content += (
+                            f"\n\n=== SOURCE DOCUMENT — {src.get('title') or document_name} ===\n"
+                            f"(This document is {src_total_chars:,} chars total. The first "
+                            f"{_INLINE_CHAR_LIMIT:,} chars are inlined below as authoritative, "
+                            f"complete context for THIS portion. For sections beyond this "
+                            f"truncation point, use the search_source_document(query) tool — "
+                            f"it searches ONLY this document.)\n"
+                            f"{inlined}\n\n"
+                            f"[SOURCE TRUNCATED AT {_INLINE_CHAR_LIMIT:,} CHARS — "
+                            f"{src_total_chars - _INLINE_CHAR_LIMIT:,} chars remain. "
+                            f"Use search_source_document to retrieve them.]"
+                        )
+                        source_text_added = True
+                        log.info(
+                            "document_agent: inlined source document chars=%d/%d chunks=%s (TRUNCATED, "
+                            "doc_id=%s wired for search_source_document)",
+                            _INLINE_CHAR_LIMIT, src_total_chars, src.get("chunk_count"),
+                            oversized_source_document_id,
+                        )
+                    else:
+                        user_content += (
+                            f"\n\n=== SOURCE DOCUMENT — {src.get('title') or document_name} ===\n"
+                            f"(This is the complete, authoritative source text. "
+                            f"Do NOT search for its contents — extract fields directly from this text.)\n"
+                            f"{src_body}"
+                        )
+                        source_text_added = True
+                        log.info(
+                            "document_agent: inlined source document chars=%s chunks=%s",
+                            src.get("char_count"), src.get("chunk_count"),
+                        )
             except Exception as e:
                 log.warning(
                     "document_agent: failed to inline source document for %s — proceeding without: %s",
@@ -1098,6 +1190,7 @@ def extract_document_data(
                 json_schema_name=json_schema_name,
                 json_schema_strict=json_schema_strict,
                 trace_id=trace_id,
+                oversized_source_document_id=oversized_source_document_id,
             ))
         except Exception as api_err:
             log.warning(
