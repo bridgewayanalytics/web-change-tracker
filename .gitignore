@@ -11,3 +11,6 @@ last_alerts.json
 .DS_Store
 ~$*.xlsx
 *.zip
+
+# Claude tool state (local only)
+.claude/
