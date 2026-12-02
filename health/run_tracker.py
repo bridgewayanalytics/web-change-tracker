@@ -132,7 +132,9 @@ class RunTracker:
 
     def record_doc_extraction_attempt(self, target_id: str, name: str, ok: bool,
                                       error: "str | None" = None,
-                                      cause: "str | None" = None) -> None:
+                                      cause: "str | None" = None,
+                                      url: "str | None" = None,
+                                      row_id: "str | None" = None) -> None:
         """Record a document extraction attempt.
 
         cause (optional) classifies the failure for better triage:
@@ -142,6 +144,10 @@ class RunTracker:
                        (prompt issue, structured-output rejection, N/A guard, etc.)
         When cause is None on a failure, we don't bump either sub-counter — the
         failure still counts toward doc_failed/doc_errors for back-compat.
+
+        url / row_id (optional) are captured per-failure and surfaced in the
+        issue email body so recipients can jump straight to the broken row
+        (`row_id` = last 8 chars of agent_call_id; matches dashboard "Alert ID").
         """
         t = self._target(target_id)
         t.doc_attempted += 1
@@ -153,8 +159,11 @@ class RunTracker:
                 t.doc_failed_fetch += 1
             elif cause == "agent":
                 t.doc_failed_agent += 1
-            if error and len(t.doc_errors) < 3:
-                t.doc_errors.append(f"{name[:50]}: {error[:120]}")
+            if len(t.doc_errors) < 3:
+                detail = {"name": name[:60], "cause": cause, "error": (error or "")[:160]}
+                if url:    detail["url"] = url
+                if row_id: detail["row_id"] = row_id[-8:]
+                t.doc_errors.append(detail)
 
     def record_snapshot(self, target_id: str, ok: bool, error: "str | None" = None) -> None:
         t = self._target(target_id)
@@ -257,9 +266,13 @@ class RunTracker:
         total_doc_agent_fail = sum(t.doc_failed_agent for t in targets)
         if total_doc_attempted > 0 and total_doc_failed > 0:
             rate = total_doc_failed / total_doc_attempted
-            sample_errors = "; ".join(
-                e for t in targets for e in t.doc_errors
-            )[:200]
+            # Flatten the per-target dicts into one compact "name: error" sample
+            # (first 2 across all targets so the flag stays short).
+            all_errs = [e for t in targets for e in t.doc_errors]
+            sample_parts = []
+            for e in all_errs[:2]:
+                sample_parts.append(f"{e.get('name','?')}: {e.get('error','?')}")
+            sample_errors = "; ".join(sample_parts)[:200]
             # Build a cause summary. Only include breakdown parts that are
             # actually non-zero — keeps message compact on the common cases.
             parts = []
@@ -373,6 +386,13 @@ class RunTracker:
                 {"target_id": t.target_id, "error": (t.error or "")[:200]}
                 for t in targets if t.error
             ][:10],
+            # Per-target structured doc errors so the issue email can render
+            # per-row diagnostics (target, URL, row_id, cause). Only emit
+            # entries for targets that actually had doc failures.
+            "targets_detail": [
+                {"target_id": t.target_id, "doc_errors": list(t.doc_errors)}
+                for t in targets if t.doc_errors
+            ],
         }
 
     # ------------------------------------------------------------------
@@ -384,7 +404,13 @@ class RunTracker:
         try:
             report = self._build_report()
             self._write_s3(report)
+            # Issue email: only when status != green
             self._send_email_if_needed(report)
+            # Heartbeat: Mon + Thu 09:43 ET runs, GREEN only (yellow/red already
+            # covered by the issue email above). Sends even on green so the
+            # recipients know the pipeline + SES delivery are both alive.
+            if report["status"] == STATUS_GREEN and _is_heartbeat_slot(self.run_timestamp):
+                self._send_heartbeat(report)
             log.info(
                 "HEALTH_RUN_COMPLETE status=%s flags=%d run_id=%s duration=%ds",
                 report["status"], len(report["flags"]), self.run_id, report["duration_seconds"],
@@ -412,6 +438,39 @@ class RunTracker:
         client.put_object(Bucket=bucket, Key="health/latest.json", Body=body, ContentType="application/json")
         dt = time.strftime("%Y-%m-%d_%H", time.gmtime(self.run_timestamp))
         client.put_object(Bucket=bucket, Key=f"health/runs/{dt}_{self.run_id}.json", Body=body, ContentType="application/json")
+
+    def _ses_send(self, subject: str, body: str, *, log_kind: str) -> None:
+        """Shared SES send used by both the issue alert and the heartbeat."""
+        from_email = os.environ.get("FROM_EMAIL", "").strip()
+        to_csv = os.environ.get("TO_EMAILS", "").strip()
+        email_enabled = os.environ.get("SEND_EMAIL", os.environ.get("EMAIL_ENABLED", "")).lower() in ("1", "true", "yes")
+        ses_region = os.environ.get("SES_REGION", "us-east-1")
+        if not email_enabled or not from_email or not to_csv:
+            log.info("health: %s email not configured — skipping", log_kind)
+            return
+        recipients = [e.strip() for e in to_csv.split(",") if e.strip()]
+        import boto3
+        client = boto3.client("ses", region_name=ses_region)
+        for recipient in recipients:
+            try:
+                client.send_email(
+                    Source=from_email,
+                    Destination={"ToAddresses": [recipient]},
+                    Message={
+                        "Subject": {"Data": subject, "Charset": "UTF-8"},
+                        "Body": {"Text": {"Data": body, "Charset": "UTF-8"}},
+                    },
+                )
+                log.info("health: sent %s to %s", log_kind, recipient)
+            except Exception as e:
+                log.warning("health: failed to send %s to %s: %s", log_kind, recipient, e)
+
+    def _send_heartbeat(self, report: dict) -> None:
+        self._ses_send(
+            subject=_build_heartbeat_subject(report),
+            body=_build_heartbeat_body(report),
+            log_kind="heartbeat",
+        )
 
     def _send_email_if_needed(self, report: dict) -> None:
         if report["status"] == STATUS_GREEN:
@@ -451,68 +510,115 @@ class RunTracker:
 # Email formatting
 # ---------------------------------------------------------------------------
 
+def _et_str(ts: int) -> str:
+    """UNIX ts → '2026-12-02 09:43 ET' (handles EST/EDT)."""
+    try:
+        from zoneinfo import ZoneInfo
+        import datetime as _dt
+        return _dt.datetime.fromtimestamp(ts, tz=ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M ET")
+    except Exception:
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+
+
+def _is_heartbeat_slot(ts: int) -> bool:
+    """True on Monday or Thursday 09:XX ET — matches the 09:43 ET scheduled slot.
+    Pipeline runs every 6h (03/09/15/21 ET), so this fires on exactly one run
+    per Mon + one per Thu = 2 heartbeats per week."""
+    try:
+        from zoneinfo import ZoneInfo
+        import datetime as _dt
+        dt = _dt.datetime.fromtimestamp(ts, tz=ZoneInfo("America/New_York"))
+        # weekday(): Mon=0, Thu=3
+        return dt.weekday() in (0, 3) and dt.hour == 9
+    except Exception:
+        return False
+
+
+def _dashboard_url() -> str:
+    return os.environ.get("DASHBOARD_URL", "https://tracker.bridgewayanalytics.com/alerts")
+
+
 def _build_subject(report: dict) -> str:
-    s = report["summary"]
-    run_dt = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(report["run_timestamp"]))
-    flags = report["flags"]
+    """Issue email subject — scannable in an inbox list."""
+    when = _et_str(report["run_timestamp"])
+    n = len(report["flags"])
     if report["status"] == STATUS_RED:
-        first = flags[0][:80] if flags else "critical failure"
-        return f"🚨 CRITICAL — Web Tracker pipeline: {first} [{run_dt}]"
-    else:
-        return f"⚠️  WARNING — Web Tracker pipeline degraded: {len(flags)} issue(s) [{run_dt}]"
+        return f"[NAIC Pipeline] RED — {n} issue{'s' if n != 1 else ''} — {when}"
+    return f"[NAIC Pipeline] YELLOW — {n} issue{'s' if n != 1 else ''} — {when}"
 
 
 def _build_body(report: dict) -> str:
-    s = report["summary"]
-    run_dt = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(report["run_timestamp"]))
-    label = {"green": "✅ Healthy", "yellow": "⚠️  Degraded", "red": "🚨 Critical"}.get(report["status"], report["status"])
+    """Issue email body — minimal diagnostic. Per flag: time + target + URL + cause.
 
+    We don't dump the full checkpoint summary anymore — recipients open the
+    dashboard for that. The job of this email is "something needs attention,
+    here is exactly what and where" in as few words as possible.
+    """
+    when = _et_str(report["run_timestamp"])
     lines = [
-        "Web Tracker Pipeline Health Report",
-        "=" * 50,
-        f"Run ID:   {report['run_id']}",
-        f"Run time: {run_dt}",
-        f"Duration: {report['duration_seconds']}s",
-        f"Status:   {label}",
+        f"Run: {report['run_id']}  |  {when}  |  status: {report['status'].upper()}",
+        f"Dashboard: {_dashboard_url()}",
         "",
-        "ISSUES",
-        "-" * 50,
-    ]
-    for i, flag in enumerate(report["flags"], 1):
-        lines.append(f"{i}. {flag}")
-
-    lines += [
-        "",
-        "CHECKPOINT SUMMARY",
-        "-" * 50,
-        f"Targets:        {s['targets_fetched']}/{s['targets_total']} fetched successfully"
-            + (f"  ({s['targets_fetch_failed']} failed)" if s["targets_fetch_failed"] else ""),
-        f"Playwright:     {s['playwright_ok']}/{s['playwright_tried']} OK"
-            + (f"  ({s['playwright_failed']} failed)" if s["playwright_failed"] else ""),
-        f"Changes found:  {s['targets_changed']} targets",
-        f"Agent calls:    {s['agents_ok']}/{s['agents_called']} succeeded",
-        f"pgvector:       {s['pgvector_connected']} targets connected",
-        f"Real alerts:    {s['real_alerts']}",
-        f"Doc extracts:   {s['doc_extractions_ok']}/{s['doc_extractions_attempted']} succeeded"
-            + (f"  ({s['doc_extractions_failed']} failed)" if s["doc_extractions_failed"] else ""),
-        f"Snapshots:      {'✗ ' + str(s['snapshots_failed']) + ' failed' if s['snapshots_failed'] else '✓ OK'}",
-        f"Alert email:    {'✓ sent' if s['email_sent'] else '✗ FAILED' if s['email_sent'] is False else 'N/A (no changes)'}",
-        f"S3 storage:     {'✓ OK' if s['storage_ok'] else '✗ FAILED' if s['storage_ok'] is False else 'unknown'}",
-        f"Org tree:       {'✓ live (Bubble API)' if s['org_tree_live'] else '✗ fallback (static file)' if s['org_tree_live'] is False else 'N/A'}",
     ]
 
+    # Per-flag block. For doc-extraction flags we have structured per-row
+    # detail in `targets[].doc_errors`; fall back to the flag text otherwise.
+    flags = report["flags"]
+    # Collect structured doc errors across all targets for per-row rendering.
+    doc_err_rows = []
+    for tgt_entry in report.get("targets_detail", []) or []:
+        for e in tgt_entry.get("doc_errors", []) or []:
+            doc_err_rows.append({**e, "target_id": tgt_entry.get("target_id", "")})
+
+    for i, flag in enumerate(flags, 1):
+        lines.append(f"── Issue {i}/{len(flags)} ──")
+        is_doc = flag.startswith("Doc extraction:")
+        if is_doc and doc_err_rows:
+            lines.append(flag.split(" — examples:")[0])  # drop the inline examples; render below
+            lines.append("")
+            for e in doc_err_rows:
+                lines.append(f"  Target: {e.get('target_id','?')}")
+                if e.get("row_id"):    lines.append(f"  Row ID: {e['row_id']}")
+                if e.get("name"):      lines.append(f"  Doc:    {e['name']}")
+                if e.get("url"):       lines.append(f"  URL:    {e['url']}")
+                if e.get("cause"):     lines.append(f"  Cause:  {e['cause']} — {e.get('error','')}")
+                else:                  lines.append(f"  Cause:  {e.get('error','')}")
+                lines.append("")
+        else:
+            lines.append(flag)
+            lines.append("")
+
+    # Append compact per-target errors + Playwright errors when present
     if report.get("playwright_errors"):
-        lines += ["", "PLAYWRIGHT ERRORS (first 10)", "-" * 50]
-        for e in report["playwright_errors"]:
-            lines.append(f"  {e['target_id']}")
-            lines.append(f"    {e['error']}")
-
+        lines.append("Playwright errors:")
+        for e in report["playwright_errors"][:5]:
+            lines.append(f"  {e['target_id']}: {e['error'][:140]}")
+        lines.append("")
     if report.get("target_errors"):
-        lines += ["", "TARGET ERRORS (first 10)", "-" * 50]
-        for e in report["target_errors"]:
-            lines.append(f"  {e['target_id']}: {e['error']}")
+        lines.append("Target errors:")
+        for e in report["target_errors"][:5]:
+            lines.append(f"  {e['target_id']}: {e['error'][:140]}")
 
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _build_heartbeat_subject(report: dict) -> str:
+    return f"[NAIC Pipeline] Heartbeat — {_et_str(report['run_timestamp'])}"
+
+
+def _build_heartbeat_body(report: dict) -> str:
+    s = report["summary"]
+    return (
+        f"Run: {report['run_id']}  |  {_et_str(report['run_timestamp'])}  |  status: GREEN\n"
+        f"\n"
+        f"{s['targets_fetched']}/{s['targets_total']} pages fetched, "
+        f"{s['agents_ok']}/{s['agents_called']} agent calls OK, "
+        f"{s['real_alerts']} alerts, "
+        f"{s['doc_extractions_ok']}/{s['doc_extractions_attempted']} doc extractions OK.\n"
+        f"\n"
+        f"Heartbeat schedule: Mon + Thu 09:43 ET. If this email stops arriving,\n"
+        f"the pipeline or SES delivery may be down — check {_dashboard_url()}.\n"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -561,12 +667,14 @@ def record_doc_extraction(*, target_id: str, doc_count: int) -> None:
 
 def record_doc_extraction_attempt(*, target_id: str, name: str, ok: bool,
                                   error: "str | None" = None,
-                                  cause: "str | None" = None) -> None:
+                                  cause: "str | None" = None,
+                                  url: "str | None" = None,
+                                  row_id: "str | None" = None) -> None:
     """Module-level helper. cause ∈ {"fetch", "agent", None} — see RunTracker.record_doc_extraction_attempt."""
     if _ACTIVE is None:
         return
     try:
-        _ACTIVE.record_doc_extraction_attempt(target_id, name, ok, error=error, cause=cause)
+        _ACTIVE.record_doc_extraction_attempt(target_id, name, ok, error=error, cause=cause, url=url, row_id=row_id)
     except Exception:
         pass
 

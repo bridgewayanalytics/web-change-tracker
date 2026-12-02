@@ -2013,6 +2013,7 @@ def _run_pipeline_agents(change_events: list[dict], run_id: str = "") -> None:
                     log.warning("document_agent: skipping '%s' — no document URL (agent output N/A)", name[:80])
                     continue
                 _target_id = ev.get("target_id", ev.get("url", ""))
+                _row_id = str(agent_output.get("agent_call_id") or "")
                 try:
                     doc_result_list = _extract_doc(
                         name, url,
@@ -2034,7 +2035,8 @@ def _run_pipeline_agents(change_events: list[dict], run_id: str = "") -> None:
                         _ht.record_doc_extraction_attempt(
                             target_id=_target_id, name=name, ok=False,
                             cause="fetch",
-                            error="PDF text unavailable (URL 403/404/timeout or hallucinated URL — see document_agent warning above)",
+                            error="PDF text unavailable (URL 403/404/timeout or hallucinated URL)",
+                            url=url, row_id=_row_id,
                         )
                     for doc_result in doc_result_list:
                         doc_results.append({"item": item, "extraction": doc_result})
@@ -2050,6 +2052,7 @@ def _run_pipeline_agents(change_events: list[dict], run_id: str = "") -> None:
                         target_id=_target_id, name=name, ok=False,
                         cause="agent",
                         error=str(_doc_exc)[:150],
+                        url=url, row_id=_row_id,
                     )
         if doc_results:
             ev["__doc_extraction"] = doc_results
@@ -3729,40 +3732,16 @@ def main() -> None:
         e for e in change_events if "error" not in e and _has_displayable_changes(e)
     ]
     targets_changed = len(events_with_meaningful_changes)
+    # Per-run change digest email was removed on 2026-12-02 per user request.
+    # The only emails the pipeline now sends are:
+    #   - Issue alert    : fired by health/run_tracker when status != green
+    #   - Heartbeat      : fired by health/run_tracker on Mon + Thu 09:43 ET
+    # The LAST_EMAIL_REPORT_FILE / REPORT_FILE on disk are kept for local
+    # debugging but are never sent via SES any more.
     if targets_changed > 0:
-        from emailer import send_report, EMAIL_ENABLED as _EMAIL_ENABLED
-
-        # Only interact with the health tracker when the email send is actually
-        # attempted. If EMAIL_ENABLED is false the pipeline deliberately skips
-        # the SES call — we must not report that as "email failed", which
-        # previously created a noisy false-positive flag in every health report
-        # (as of 2026-12-01 health cleanup).
-        if _EMAIL_ENABLED:
-            if LAST_EMAIL_REPORT_FILE.exists():
-                email_body = LAST_EMAIL_REPORT_FILE.read_text(encoding="utf-8")
-                log.info("Email body source: last_email_report.txt")
-            else:
-                email_body = REPORT_FILE.read_text(encoding="utf-8")
-                log.info("Email body source: last_report.txt")
-            try:
-                any_sent = send_report(email_body, targets_changed)
-                if any_sent:
-                    _ht.record_email_send(ok=True)
-                else:
-                    # EMAIL_ENABLED was true but send_report returned False —
-                    # misconfiguration (missing FROM_EMAIL/TO_EMAILS) or every
-                    # recipient was rejected by SES. The emailer prints the
-                    # specific reason; surface a generic flag here.
-                    _ht.record_email_send(
-                        ok=False,
-                        error="send_report returned False — SES rejected all recipients or FROM_EMAIL/TO_EMAILS missing",
-                    )
-            except Exception as _email_exc:
-                log.warning("send_report failed: %s", _email_exc)
-                _ht.record_email_send(ok=False, error=str(_email_exc)[:200])
-        else:
-            log.info("Email disabled (EMAIL_ENABLED=false); skipping SES send for %d targets_changed",
-                     targets_changed)
+        log.info("Per-run change digest disabled — %d targets changed; dashboard: %s",
+                 targets_changed,
+                 os.environ.get("DASHBOARD_URL", "https://tracker.bridgewayanalytics.com/alerts"))
 
     if os.environ.get("CHANGELOG_BUCKET", "").strip():
         from storage.changelog_s3 import append_change_events as s3_append
