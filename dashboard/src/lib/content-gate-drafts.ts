@@ -95,17 +95,25 @@ export async function deleteDraft(agentCallId: string, libraryItemUrl: string | 
 // can be slow on a prefix with thousands of objects, so cache for 30s.
 
 const LIST_CACHE_TTL = 30_000;
-let listCache: { ids: Set<string>; ts: number } | null = null;
+let listCache: { keys: Set<string>; ts: number } | null = null;
 
 export function bustDraftsListCache() {
   listCache = null;
 }
 
-export async function listDraftCallIds(): Promise<Set<string>> {
+/**
+ * List all draft composite keys as `"${agent_call_id}::${slug}"` strings.
+ *
+ * Slug mirrors `slugForUrl()` — the 16-char sha256 prefix of the row's
+ * `library_item_url`, or the sentinel `__no_url__` when there is no URL.
+ * Returning composites lets the AlertsTable Editing badge check per-sibling
+ * instead of per-call: a draft on sibling A no longer lights every sibling.
+ */
+export async function listDraftKeys(): Promise<Set<string>> {
   if (listCache && Date.now() - listCache.ts < LIST_CACHE_TTL) {
-    return listCache.ids;
+    return listCache.keys;
   }
-  const ids = new Set<string>();
+  const keys = new Set<string>();
   let continuationToken: string | undefined;
   do {
     const resp = await getS3().send(new ListObjectsV2Command({
@@ -118,10 +126,22 @@ export async function listDraftCallIds(): Promise<Set<string>> {
       const key = obj.Key ?? "";
       const rest = key.slice(PREFIX.length);
       const slash = rest.indexOf("/");
-      if (slash > 0) ids.add(rest.slice(0, slash));
+      if (slash <= 0) continue;
+      const callId = rest.slice(0, slash);
+      const slug = rest.slice(slash + 1).replace(/\.json$/, "");
+      keys.add(`${callId}::${slug}`);
     }
     continuationToken = resp.IsTruncated ? resp.NextContinuationToken : undefined;
   } while (continuationToken);
-  listCache = { ids, ts: Date.now() };
-  return ids;
+  listCache = { keys, ts: Date.now() };
+  return keys;
+}
+
+/**
+ * Deterministic 16-char url slug used in both the S3 key path and the
+ * composite keys returned by `listDraftKeys()`. Exported so the AlertsTable
+ * client can compute it per row and check membership without round-tripping.
+ */
+export function slugForUrlPublic(libraryItemUrl: string | null | undefined): string {
+  return slugForUrl(libraryItemUrl);
 }

@@ -1222,21 +1222,64 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
     `${String(r.agent_call_id ?? "")}::${String(r.library_item_url ?? "")}`;
   const [rowOverrides, setRowOverrides] = useState<Map<string, Partial<AlertRow>>>(new Map());
 
-  // Set of agent_call_ids with a Content Gate draft on disk. Drives the amber
-  // "Editing" badge in the Actions cell. Refetched when a modal closes so a
-  // just-persisted draft (or just-wiped draft after full publish) shows up.
-  const [draftIds, setDraftIds] = useState<Set<string>>(new Set());
+  // Set of composite draft keys `"${call_id}::${url_slug}"` — the server uses the
+  // same keying on S3 (`content_gate_drafts/<call_id>/<slug>.json`), so the
+  // Editing badge check is per-sibling instead of per-call. Previously this was
+  // a `Set<call_id>` which meant a draft on one sibling lit every sibling.
+  const [draftKeys, setDraftKeys] = useState<Set<string>>(new Set());
   const refreshDraftIds = React.useCallback(() => {
-    console.log("[content-gate-draft] fetching drafts list");
     fetch("/api/content-gate/drafts", { cache: "no-store" })
-      .then(r => { console.log("[content-gate-draft] GET /drafts →", r.status); return r.json(); })
-      .then((d: { agent_call_ids?: string[] }) => {
-        console.log("[content-gate-draft] drafts list:", d.agent_call_ids);
-        setDraftIds(new Set(d.agent_call_ids ?? []));
-      })
+      .then(r => r.json())
+      .then((d: { draft_keys?: string[] }) => setDraftKeys(new Set(d.draft_keys ?? [])))
       .catch(e => console.error("[content-gate-draft] drafts list failed", e));
   }, []);
   useEffect(() => { refreshDraftIds(); }, [refreshDraftIds]);
+
+  // Map url -> 16-char sha256 slug (matching slugForUrl() in content-gate-drafts.ts).
+  // Pre-computed via Web Crypto so the badge render stays synchronous.
+  const [slugMap, setSlugMap] = useState<Map<string, string>>(new Map());
+  const rowDraftKey = React.useCallback((r: AlertRow): string => {
+    const callId = String(r.agent_call_id ?? "");
+    const url = String(r.library_item_url ?? "").trim();
+    if (!url || url === "N/A") return `${callId}::__no_url__`;
+    const slug = slugMap.get(url) ?? "";
+    return slug ? `${callId}::${slug}` : "";
+  }, [slugMap]);
+
+  // Hash every row's library_item_url to the same 16-char sha256 slug the server
+  // uses in content_gate_drafts/<call_id>/<slug>.json so `rowDraftKey(row)` can
+  // do a synchronous membership check against `draftKeys`. Re-runs when `rows`
+  // changes; only hashes URLs we haven't hashed yet.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const toHash: string[] = [];
+      for (const r of rows) {
+        const url = String((r as AlertRow).library_item_url ?? "").trim();
+        if (!url || url === "N/A") continue;
+        if (!slugMap.has(url)) toHash.push(url);
+      }
+      if (toHash.length === 0) return;
+      const additions = new Map<string, string>();
+      for (const url of toHash) {
+        try {
+          const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
+          const hex = Array.from(new Uint8Array(digest))
+            .map(b => b.toString(16).padStart(2, "0"))
+            .join("")
+            .slice(0, 16);
+          additions.set(url, hex);
+        } catch { /* non-browser */ }
+      }
+      if (cancelled || additions.size === 0) return;
+      setSlugMap(prev => {
+        const next = new Map(prev);
+        additions.forEach((v, k) => next.set(k, v));
+        return next;
+      });
+    })();
+    return () => { cancelled = true; };
+  }, [rows, slugMap]);
 
   function setUploadState(callId: string, state: string) {
     setUploadStates((prev) => new Map(prev).set(callId, state));
@@ -1738,7 +1781,11 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                             // Editing badge takes precedence over Complete — if the user re-opened a
                             // completed row and has unsaved tweaks, surface that signal (otherwise
                             // the pending edit would be invisible under the ✓ Complete pill).
-                            const hasDraft = draftIds.has(callId);
+                            // Check per-sibling via the composite (call_id, url_slug) key so a
+                            // draft on sibling A doesn't light the badge on sibling B. Rows that
+                            // consolidate into a shared Content Gate already early-return above at
+                            // `!isFirstInCgGroup` so the badge naturally stays single-badge-per-group.
+                            const hasDraft = draftKeys.has(rowDraftKey(row));
                             if (hasDraft) {
                               return (
                                 <button
