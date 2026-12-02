@@ -18,7 +18,7 @@ interface ContentGateModalProps {
   onFieldPatched: (fields: Partial<AlertRow>) => void;
 }
 
-type SectionStatus = "idle" | "loading" | "done" | "error";
+type SectionStatus = "idle" | "loading" | "done" | "error" | "duplicate";
 
 interface ValidationIssue {
   field: string;
@@ -121,6 +121,12 @@ interface BubbleRecord {
 interface SectionState {
   status: SectionStatus;
   error?: string;
+  // Only populated when status === "duplicate" — the ingest backend already has
+  // this content in `existing_namespace` under `existing_title` and did not move
+  // or re-ingest it. Surfaced in the KB dropdown row instead of "✓ Added".
+  existing_namespace?: string;
+  existing_title?: string;
+  detail?: string;
 }
 
 interface AgendaItemPreview {
@@ -1024,23 +1030,35 @@ function AddToVectorStoreButton({ options }: { options: VectorStoreOption[] }) {
       {open && (
         <div className="absolute right-0 bottom-full mb-1 w-64 bg-white border border-gray-200 rounded-md shadow-lg z-30 overflow-hidden">
           {options.map(opt => {
-            const isDone     = opt.state.status === "done";
-            const isLoading  = opt.state.status === "loading";
-            const isError    = opt.state.status === "error";
-            const isDisabled = opt.disabled || isDone || isLoading;
+            const isDone      = opt.state.status === "done";
+            const isLoading   = opt.state.status === "loading";
+            const isError     = opt.state.status === "error";
+            const isDuplicate = opt.state.status === "duplicate";
+            // Duplicate = content lives in a different namespace already; leave
+            // the row clickable so the user can retarget if they want. Done +
+            // loading remain disabled to avoid double-firing.
+            const isDisabled  = opt.disabled || isDone || isLoading;
+            const duplicateTooltip = isDuplicate
+              ? `Already indexed in ${opt.state.existing_namespace ?? "another namespace"}${opt.state.existing_title ? ` as "${opt.state.existing_title}"` : ""}. Backend left it there — click another destination to retarget.`
+              : undefined;
             return (
               <button
                 key={opt.value}
                 type="button"
                 disabled={isDisabled}
-                title={opt.disabledReason}
+                title={duplicateTooltip ?? opt.disabledReason}
                 onClick={() => { setOpen(false); opt.onSelect(); }}
                 className={`w-full text-left px-3 py-2 flex items-center justify-between gap-2 border-b border-gray-100 last:border-0 ${isDisabled ? "opacity-60 cursor-not-allowed" : "hover:bg-gray-50"}`}
               >
                 <span className="text-[12px] text-gray-800 flex-1">{opt.label}</span>
-                {isDone     && <span className="text-[10px] text-green-600 font-semibold">✓ Added</span>}
-                {isLoading  && <span className="text-[10px] text-gray-400 italic">Working…</span>}
-                {isError    && <span className="text-[10px] text-red-500 font-medium" title={opt.state.error}>Failed</span>}
+                {isDone      && <span className="text-[10px] text-green-600 font-semibold">✓ Added</span>}
+                {isLoading   && <span className="text-[10px] text-gray-400 italic">Working…</span>}
+                {isError     && <span className="text-[10px] text-red-500 font-medium" title={opt.state.error}>Failed</span>}
+                {isDuplicate && (
+                  <span className="text-[10px] text-amber-600 font-medium" title={duplicateTooltip}>
+                    ⚠ Already in {opt.state.existing_namespace ? opt.state.existing_namespace.replace(/^ba:/, "") : "another KB"}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -2013,12 +2031,33 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
       ? { "newsreel-generation:ART": { status: "done" as SectionStatus } }
       : {}),
   }));
-  function setKbState(namespace: string, status: SectionStatus, error?: string) {
-    setKbIngestState(prev => ({ ...prev, [namespace]: { status, error } }));
+  function setKbState(namespace: string, next: Partial<SectionState> & { status: SectionStatus }) {
+    setKbIngestState(prev => ({ ...prev, [namespace]: next }));
+  }
+
+  // Shared handler: read the ingest response's status (processing/ready/duplicate)
+  // and push the right SectionState shape. `duplicate` means the content already
+  // lives in another namespace and the backend left it there — surface the other
+  // namespace in the UI instead of claiming success.
+  function applyIngestResult(namespace: string, data: Record<string, unknown>) {
+    const status = String(data.status ?? "");
+    if (status === "duplicate") {
+      setKbState(namespace, {
+        status: "duplicate",
+        existing_namespace: String(data.existing_namespace ?? ""),
+        existing_title: data.existing_title ? String(data.existing_title) : undefined,
+        detail: data.detail ? String(data.detail) : undefined,
+      });
+      return { isNewIndex: false };
+    }
+    // "ready" (same ns dedup) and "processing" (new upload) both count as success
+    // for the target namespace — the content is in that namespace at the end.
+    setKbState(namespace, { status: "done" });
+    return { isNewIndex: true };
   }
 
   async function handlePublishTranscript(namespace: string = "newsreel-generation:ART") {
-    setKbState(namespace, "loading");
+    setKbState(namespace, { status: "loading" });
     try {
       const resp = await fetch("/api/ingest/approve-transcript", {
         method: "POST",
@@ -2027,17 +2066,20 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
       });
       const data = await resp.json() as Record<string, unknown>;
       if (!resp.ok) throw new Error(String(data.error ?? "Ingest failed"));
-      setKbState(namespace, "done");
-      // The row's ingest_status flag only tracks the primary (newsreel) destination so
-      // the Alerts table "✓ Complete" badge keeps its original meaning.
-      if (namespace === "newsreel-generation:ART") onFieldPatched({ ingest_status: "approved" });
+      const { isNewIndex } = applyIngestResult(namespace, data);
+      // Row-level `ingest_status: "approved"` tracks only the primary Newsreel
+      // destination AND only when the content actually lands there (not when
+      // the backend returns duplicate from another namespace).
+      if (namespace === "newsreel-generation:ART" && isNewIndex) {
+        onFieldPatched({ ingest_status: "approved" });
+      }
     } catch (err) {
-      setKbState(namespace, "error", err instanceof Error ? err.message : String(err));
+      setKbState(namespace, { status: "error", error: err instanceof Error ? err.message : String(err) });
     }
   }
 
   async function handlePublishDocument(namespace: string = "newsreel-generation:ART") {
-    setKbState(namespace, "loading");
+    setKbState(namespace, { status: "loading" });
     try {
       const resp = await fetch("/api/ingest/approve-document", {
         method: "POST",
@@ -2046,9 +2088,9 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
       });
       const data = await resp.json() as Record<string, unknown>;
       if (!resp.ok) throw new Error(String(data.error ?? "Ingest failed"));
-      setKbState(namespace, "done");
+      applyIngestResult(namespace, data);
     } catch (err) {
-      setKbState(namespace, "error", err instanceof Error ? err.message : String(err));
+      setKbState(namespace, { status: "error", error: err instanceof Error ? err.message : String(err) });
     }
   }
 

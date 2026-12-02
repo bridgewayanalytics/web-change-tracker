@@ -319,6 +319,17 @@ pass — the backend confirmed the Newsreel chat doesn't search either.
   user-upload-chat docs have the 14-day TTL described in the spec §7). A
   wrong-destination push stays in the KB until the backend team deletes it.
   Treat the dropdown as a committed write.
+- **Three-way response status** (backend contract 2026-12-02): every 200
+  from `/internal/documents/ingest` carries `status` ∈ `{processing, ready,
+  duplicate}`. `processing` = new doc queued. `ready` = same content already
+  indexed in the requested namespace. `duplicate` = same content already
+  indexed in a *different* namespace and the backend left it there; body
+  includes `{namespace, document_id, title, detail}`. The server route
+  surfaces the status to the client; the dropdown renders `⚠ Already in
+  <other ns>` (amber) instead of `✓ Added` for duplicates, and keeps the
+  row clickable so the user can retarget. The row-level
+  `ingest_status: "approved"` stamp also gates on non-duplicate — a
+  duplicate hit from any namespace is "not added here."
 
 ### Proxy via S3 (naic.org WAF bypass)
 

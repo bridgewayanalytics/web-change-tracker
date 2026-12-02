@@ -7,6 +7,26 @@
 
 ---
 
+## Resolution (closed 2026-12-02 by backend)
+
+Backend traced all five submissions and cleaned up. Corrections vs. the initial writeup below:
+
+- **`doc_id 12547` was the Life blank**, not the Accident & Health content I assumed from the stored title. Deleted.
+- **`doc_id 12688` was the Property/Casualty blank.** Deleted.
+- The actual Accident & Health handbook (4.42 MB, Nov 24 13:02:30 ET) had been indexed in `ba:International Guidelines` as a misfile and was already deleted on Nov 30.
+- The Private Credit submission never created a new document — the PDF was already in the index from a September newsreel-chat upload and the ingest endpoint matched our submission to it. **The backend put that one back after the earlier delete** (it's in `newsreel-generation:ART` again).
+
+**None of these were ever sent to `newsreel-generation:ART`** — the Nov 24 requests carried `ba:NAIC Guidelines` (Life) and `ba:International Guidelines` (Accident & Health, Private Credit). The historical `ingest_status: "approved"` stamps for Newsreel Generation were the stamp-fires-regardless-of-namespace bug (fixed in our server route on 2026-11-30).
+
+**New backend response contract** (see `newsreel-ingest-api.md § Response`): every 200 response includes a `status` field —
+- `processing` — new document queued for indexing
+- `ready` — same content already indexed in the namespace you sent
+- `duplicate` — same content already indexed in a DIFFERENT namespace; backend leaves it there and returns `{ namespace, document_id, title, detail }`
+
+Our side now treats `duplicate` as "not added here" instead of `✓ Added` (Dashboard commit landing with this doc update). Server-side audit log added — every submission writes `namespace` + returned `document_id` to CloudWatch so the next trace does not depend on the backend's 7-day request retention.
+
+---
+
 ## 1. Docs to delete
 
 ### a. `ba:NAIC Guidelines` — `document_id = 12547`

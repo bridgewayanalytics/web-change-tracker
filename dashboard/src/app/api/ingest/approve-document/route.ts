@@ -174,14 +174,37 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Row-level `ingest_status: "approved"` only tracks the primary
-    // newsreel-generation:ART destination so the AlertsTable "✓ Complete" badge
-    // keeps its original meaning. Non-primary destinations (ba:NAIC Guidelines,
-    // etc.) were ingesting successfully but also stamping this flag — making
-    // the UI claim the doc was in the Newsreel KB when the backend put it
-    // somewhere else entirely (bug caught 2026-11-24 on the Accident & Health
-    // row). Per-namespace state lives in kbIngestState on the modal.
-    if (namespace === "newsreel-generation:ART") {
+    // Response contract (per backend, 2026-12-02):
+    //   status: "processing" — new document queued for indexing
+    //   status: "ready"      — same content already indexed in this namespace
+    //   status: "duplicate"  — same content already indexed in a DIFFERENT namespace;
+    //                          backend leaves it where it was and returns
+    //                          { namespace, document_id, title, detail }
+    // We must treat "duplicate" as "not added here" — the user asked for ns A but
+    // the doc sits in ns B. The row flag below gates on it, and the client surfaces
+    // it in the dropdown as "Already in <other ns>" instead of ✓ Added.
+    const ingestStatus = String(ingestBody.status ?? "processing");
+    const isDuplicate = ingestStatus === "duplicate";
+
+    // Audit log per submission so the next backend trace is fast (they asked for
+    // this in the 2026-12-02 reply — their request logs are 7-day, ours aren't).
+    console.info(
+      "[/api/ingest/approve-document] OK",
+      JSON.stringify({
+        agent_call_id,
+        library_item_url,
+        requested_namespace: namespace,
+        ingest_status: ingestStatus,
+        document_id: ingestBody.document_id ?? null,
+        existing_namespace: isDuplicate ? ingestBody.namespace : null,
+      }),
+    );
+
+    // Row-level `ingest_status: "approved"` tracks the primary
+    // newsreel-generation:ART destination. Skip on duplicate (the content lives
+    // somewhere else, not in Newsreel) and on non-primary namespaces (so the
+    // Alerts-table "✓ Complete" badge keeps its original meaning).
+    if (namespace === "newsreel-generation:ART" && !isDuplicate) {
       await patchJsonlRows(
         getS3(), BUCKET, DOC_KEY,
         { agent_call_id, library_item_url },
@@ -192,8 +215,13 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({
       ok: true,
-      status: ingestBody.status ?? "submitted",
+      status: ingestStatus,
       document_id: ingestBody.document_id,
+      // Only present when status === "duplicate" — the namespace + title + id
+      // of the pre-existing copy the backend decided not to touch.
+      existing_namespace: isDuplicate ? ingestBody.namespace : undefined,
+      existing_title: isDuplicate ? ingestBody.title : undefined,
+      detail: isDuplicate ? ingestBody.detail : undefined,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

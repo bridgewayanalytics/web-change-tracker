@@ -110,13 +110,33 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await patchJsonlRows(getS3(), BUCKET, ALERTS_KEY, { agent_call_id }, { ingest_status: "approved" });
-    bustAlertsCache();
+    // See approve-document for the processing / ready / duplicate contract.
+    const ingestStatus = String(ingestBody.status ?? "processing");
+    const isDuplicate = ingestStatus === "duplicate";
+
+    console.info(
+      "[/api/ingest/approve-transcript] OK",
+      JSON.stringify({
+        agent_call_id,
+        requested_namespace: namespace,
+        ingest_status: ingestStatus,
+        document_id: ingestBody.document_id ?? null,
+        existing_namespace: isDuplicate ? ingestBody.namespace : null,
+      }),
+    );
+
+    if (namespace === "newsreel-generation:ART" && !isDuplicate) {
+      await patchJsonlRows(getS3(), BUCKET, ALERTS_KEY, { agent_call_id }, { ingest_status: "approved" });
+      bustAlertsCache();
+    }
 
     return NextResponse.json({
       ok: true,
-      status: ingestBody.status ?? "submitted",
+      status: ingestStatus,
       document_id: ingestBody.document_id,
+      existing_namespace: isDuplicate ? ingestBody.namespace : undefined,
+      existing_title: isDuplicate ? ingestBody.title : undefined,
+      detail: isDuplicate ? ingestBody.detail : undefined,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
