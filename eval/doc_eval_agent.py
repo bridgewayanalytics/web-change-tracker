@@ -570,6 +570,7 @@ def _prepare_eval_args(rows: list[dict], alert_row: dict | None = None) -> dict:
     agent_call_id = str(first.get("agent_call_id") or "unknown").strip()
     is_transcript = first.get("extraction_source") == "transcript"
     oversized_source_document_id: int | None = None
+    backend_document_id: int | None = None
 
     if is_transcript:
         # Transcripts live in our own S3 bucket, not NAIC — no WAF risk,
@@ -588,10 +589,17 @@ def _prepare_eval_args(rows: list[dict], alert_row: dict | None = None) -> dict:
             else document_url
         )
         if vectorization_url and vectorization_url.upper() not in {"N/A", ""}:
-            doc_text, oversized_source_document_id = _read_source_from_backend(vectorization_url)
+            doc_text, backend_document_id = _read_source_from_backend(vectorization_url)
         else:
             doc_text = None
         source_log_target = vectorization_url[:80] if vectorization_url else "(no URL)"
+
+    # Mirror extraction: only wire the search_source_document tool when the
+    # source was actually truncated (same `_INLINE_CHAR_LIMIT` threshold as
+    # `bubble/document_agent.py`). When the full source fits inline, the
+    # agent has everything in its prompt and the extra tool is noise.
+    if doc_text and len(doc_text) > _INLINE_CHAR_LIMIT:
+        oversized_source_document_id = backend_document_id
 
     log.info(
         "doc_eval_agent: source for QA agent_call_id=%s target=%s — %s",
