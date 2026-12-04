@@ -921,6 +921,29 @@ and the modal reports `found: true`, suppressing the `eventFallbackToCreate`
 → `fallbackNotice` chain. Users then see "Update event" when CREATE is what
 will actually happen at sync time.
 
+### Materials-wins primary election in consolidated groups
+
+When a Content-Gate group consolidates (2+ siblings sharing `(agent_call_id,
+event_preview.match_key)` with a non-N/A match_key and `bubble_action.event`
+set), the modal needs to pick a single sibling's `library_item_preview` to
+show in its Library Item card. The clicked row isn't always the right answer
+— b20ab461's pattern is an "Agenda" sibling plus an "Agenda & Materials"
+sibling both referencing the same Dec 3 Blanks (E) Working Group event, and
+the Agenda-only one is the slimmer document.
+
+`electPrimary(siblings, clicked)` in `AlertsTable.tsx` scans the siblings for
+any whose `alert_type` or `library_item_preview.title` contains "Materials"
+(case-insensitive) and promotes that row to the modal's primary. Falls back
+to the clicked row when no Materials sibling exists. All three Content Gate
+button sites (Editing / Complete / idle) open with `primaryEffectiveRow`
+(primary + its own `rowOverrides` entry), so the modal carries the Materials
+document's title/URL/type/preview rather than the Agenda-only one.
+
+Single-type groups are unaffected — the clicked row is still the primary.
+Phase 2 (stacked per-library-item cards) can still surface the Agenda-only
+sibling as its own card once it lands; the primary-election step is only
+about which sibling drives the modal's current single library-item slot.
+
 ### Sibling-row stamp scoping
 
 Sibling rows share `agent_call_id` but have distinct `library_item_url`
