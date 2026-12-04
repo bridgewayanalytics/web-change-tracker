@@ -1662,6 +1662,23 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                 const isLastInCgGroup = nextCgKey !== cgKey;
                 const cgSiblings = cgGroupSiblings.get(cgKey) ?? [row];
                 const cgGroupSize = cgSiblings.length;
+                // Elect the primary row for the Content Gate modal. When a group contains
+                // both a plain "Agenda" sibling and an "Agenda & Materials" sibling (same
+                // event, two documents), the Materials one carries the richer content so
+                // its library_item_preview should populate the modal — otherwise users
+                // open the gate and see only the slimmer Agenda document under what looks
+                // like a single consolidated publish. Falls back to the clicked row.
+                const electPrimary = (sibs: AlertRow[], clicked: AlertRow): AlertRow => {
+                  const materials = sibs.find(s => {
+                    const at = String(s.alert_type ?? "").toLowerCase();
+                    const ba = s.bubble_action as Record<string, unknown> | null | undefined;
+                    const lp = (ba?.library_item_preview as Record<string, unknown> | undefined) ?? {};
+                    const t = String(lp.title ?? "").toLowerCase();
+                    return at.includes("materials") || t.includes("materials");
+                  });
+                  return materials ?? clicked;
+                };
+                const primaryCgRow = electPrimary(cgSiblings, row);
                 // Visual grouping — bolder gray-900 frame when 2+ rows share the cgKey.
                 // Matches the weight of the existing row borders so the group reads as
                 // a cohesive unit rather than a soft tint.
@@ -1785,11 +1802,21 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                             // draft on sibling A doesn't light the badge on sibling B. Rows that
                             // consolidate into a shared Content Gate already early-return above at
                             // `!isFirstInCgGroup` so the badge naturally stays single-badge-per-group.
+                            // Open with the elected primary (materials-wins) + its own overrides
+                            // rather than the clicked row. If the group has no materials sibling
+                            // primaryCgRow === row, so this is a no-op for ordinary groups.
+                            const primaryOverrides = rowOverrides.get(rowOverrideKey(primaryCgRow)) ?? {};
+                            const primaryEffectiveRow = { ...primaryCgRow, ...primaryOverrides } as AlertRow;
+                            const openGate = () => {
+                              setContentGateRow(primaryEffectiveRow);
+                              setContentGateSiblings(cgSiblings);
+                            };
+
                             const hasDraft = draftKeys.has(rowDraftKey(row));
                             if (hasDraft) {
                               return (
                                 <button
-                                  onClick={() => { setContentGateRow(effectiveRow as AlertRow); setContentGateSiblings(cgSiblings); }}
+                                  onClick={openGate}
                                   className="text-[11px] font-medium text-amber-600 hover:text-amber-800 hover:underline whitespace-nowrap"
                                   title="Unsaved edits in Content Gate — click to resume"
                                 >
@@ -1801,7 +1828,7 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                             if (isComplete) {
                               return (
                                 <button
-                                  onClick={() => { setContentGateRow(effectiveRow as AlertRow); setContentGateSiblings(cgSiblings); }}
+                                  onClick={openGate}
                                   className="text-[11px] font-medium text-green-600 hover:text-green-800 hover:underline whitespace-nowrap"
                                 >
                                   ✓ Complete
@@ -1811,7 +1838,7 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
 
                             return (
                               <button
-                                onClick={() => setContentGateRow(effectiveRow as AlertRow)}
+                                onClick={openGate}
                                 className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 hover:underline whitespace-nowrap"
                               >
                                 Content Gate
