@@ -135,12 +135,49 @@ so the agent still has link metadata.
 
 ### `eval/doc_eval_agent.py` (QA)
 
-Same shape as extraction: fetches the document via `_fetch_document_text`
-(or transcript S3 for transcript rows), **inlines** the source under
-`=== SOURCE DOCUMENT ===`, and fetches before/after HTML from S3. Current
-state (2026-11-19) inlines HTML in the QA prompt too — mirror of
-`document_agent` HTML-in-vector-store is a follow-up. `trace_id` =
-`agent_call_id` of the extraction being graded.
+**Exact symmetry with `document_agent.py` (as of 2026-12-04).** The QA
+grader reaches source + HTML through the same channels the extraction used,
+so it grades against the same bytes the extraction saw:
+
+1. **Source text.** `_read_source_from_backend(url)` calls
+   `document_text(doc_uuid_for(url))`. The extraction already ingested the
+   PDF under this deterministic uuid with `ttl_hours=24*30`; the QA gets the
+   same Docling-stitched text back. No fresh NAIC fetch. No pypdf
+   re-extraction. If the backend returns nothing (TTL expired, never
+   ingested), the prompt gets `=== SOURCE DOCUMENT — UNAVAILABLE ===` with
+   an explicit instruction to flag content-dependent fields
+   `Partially Correct / source_unavailable` instead of fabricating from HTML
+   or search hits.
+2. **Size-tiered inlining.** Same `_INLINE_CHAR_LIMIT = 240_000` as the
+   extraction. For oversized sources, `_run_agent_async` wires a second
+   tool `search_source_document(query)` that POSTs to `/knowledge/search`
+   scoped via `document_id` to the source alone — same shape as
+   `_run_with_pgvector` in `document_agent.py`.
+3. **Before/after HTML.** Fetched from S3, then re-asserted via
+   `ingest_page_snapshots(agent_call_id, before, after)`. Because the
+   extraction already uploaded under the same `(acid, side)` sha256 uuids,
+   the backend returns `status=cached` and zero re-indexing happens — the
+   QA just gets back the same two namespace strings. Those namespaces are
+   appended to `search_knowledge_base`'s scope so the grader can reach
+   `Updated:` labels, link titles, tab context. HTML is NOT inlined.
+4. **Search scope.** `search_knowledge_base(query)` reaches reference
+   namespaces + page-snapshot namespaces (mirror of extraction). The source
+   document namespace is NOT in scope — source is inlined.
+5. **`trace_id`** = `agent_call_id` of the extraction being graded.
+
+Transcript rows (`extraction_source == "transcript"`) remain on the S3
+path — transcripts live in our own bucket and are not WAF-protected.
+
+**Why this matters (incident 2026-12-04):** the old path
+`_fetch_document_text(url)` did a fresh `requests.get()` to NAIC with a
+bare Mozilla UA. NAIC's Cloudflare WAF 403'd every call. 117 failed
+fetches over 7 days, 74 unique extractions affected, 0 successes. The QA
+agent then graded against the before/after HTML ("meeting summary") and
+reference-collection hits — and because the system prompt still told it
+the source was inlined and said not to search for it, the agent invented
+alternate agenda item lists from whatever it could see. The fix is this
+symmetry rewrite. Full timeline + reproduction: `docs/incident-wta-qa-waf-2026-12-04.md`
+(if present) and the commit referencing agent call `90dbc92c-18e8-40c1-ab17-09846ac37ba2`.
 
 ### `bubble/page_change_agent.py` (WTA)
 

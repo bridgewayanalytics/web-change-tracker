@@ -168,7 +168,11 @@ def prevectorize(
     Returns sorted list of agent_call_ids whose documents are now (or were already) vectorized.
     """
     from bubble.doc_extraction_ingest import arm_if_ready, ingest_and_arm
-    from eval.doc_eval_agent import _fetch_pdf_text
+    # Use the extraction agent's PDF fetcher — it already has _BROWSERY_HEADERS
+    # (full browser-like headers that pass NAIC's Cloudflare WAF) and a
+    # Playwright fallback for newsroom-article HTML pages. The eval QA agent's
+    # old fetcher was removed when the QA agent switched to backend-cached text.
+    from bubble.document_agent import _fetch_pdf_text
 
     url_entries = _unique_pdf_urls(rows)
     log.info("Unique PDF URLs to process: %d", len(url_entries))

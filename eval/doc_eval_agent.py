@@ -1,15 +1,27 @@
 """
 Document extraction QA evaluation agent — one call per doc extraction row.
 
-The QA agent accesses document content exclusively via pgvector search tools.
-PDF text is fetched only for vectorization via ingest_and_arm() — it is never
-injected into the prompt. The agent receives:
-  - Document title and URL
-  - Instruction to search the knowledge base (document-specific namespace appended)
-  - Org tree reference
-  - The extraction output to evaluate
+The QA agent sees the source document and the before/after HTML through the
+EXACT same channels the extraction agent used (bubble/document_agent.py):
 
-Plus the extraction output to evaluate against that source material.
+  - Source document: `document_text(doc_uuid_for(url))` reads the backend's
+    stitched, Docling-processed text — the same bytes the extraction agent
+    inlined in its own prompt. No re-fetch from NAIC (NAIC's Cloudflare WAF
+    403s most browser UAs, which broke the old path for every PDF in the
+    corpus — see docs/knowledge-base-integration.md "QA/extraction symmetry").
+  - Before/after HTML: `ingest_page_snapshots(agent_call_id, …)` is idempotent
+    against the deterministic `(acid, side)` uuid the extraction already
+    uploaded under; it returns `status=cached` and the same two
+    `document-extraction:<snapshot_uuid>` namespaces. Those namespaces get
+    appended to the QA agent's `search_knowledge_base` scope (same as
+    extraction) so the grader reaches `Updated:` labels, link titles, tab
+    context the same way the extraction did — no raw HTML in the prompt.
+  - Size handling: source text ≤ 240 k chars is inlined whole; above that,
+    the first 240 k is inlined with a truncation marker and the agent is
+    given a `search_source_document(query)` tool scoped to the source's
+    backend document_id (mirror of document_agent `_INLINE_CHAR_LIMIT`).
+
+Only transcripts are pulled from our own S3 bucket (not WAF-protected).
 """
 
 import asyncio
@@ -78,56 +90,6 @@ def _pgvector_enabled() -> bool:
     return bool(os.environ.get("CHATKIT_INTERNAL_API_KEY", "").strip())
 
 
-_NAIC_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Referer": "https://content.naic.org/",
-    "Accept": "*/*",
-}
-
-
-def _fetch_single_pdf(url: str) -> str | None:
-    """Fetch and extract text from a single PDF URL. Returns None on any failure."""
-    url = url.strip()
-    if not url or not url.lower().split("?")[0].endswith(".pdf"):
-        log.info("doc_eval_agent: skipping non-PDF URL %s", url[:80])
-        return None
-    try:
-        import requests
-        resp = requests.get(url, timeout=30, headers=_NAIC_HEADERS)
-        resp.raise_for_status()
-        from scrape.pdf_meeting_meta import _extract_plain_text
-        text = _extract_plain_text(resp.content)
-        if text and text.strip():
-            log.info("doc_eval_agent: fetched PDF text (%d chars) from %s", len(text), url[:80])
-            return text.strip()
-        log.warning("doc_eval_agent: PDF fetched but extracted no text from %s", url[:80])
-    except Exception as e:
-        log.warning("doc_eval_agent: could not fetch PDF from %s: %s", url[:80], e)
-    return None
-
-
-def _fetch_docx_text(url: str) -> str | None:
-    """Fetch and extract text from a .docx URL. Returns None on any failure."""
-    url = url.strip()
-    if not url or not any(url.lower().split("?")[0].endswith(ext) for ext in (".docx", ".doc")):
-        return None
-    try:
-        import requests
-        from io import BytesIO
-        resp = requests.get(url, timeout=30, headers=_NAIC_HEADERS)
-        resp.raise_for_status()
-        from docx import Document
-        doc = Document(BytesIO(resp.content))
-        text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
-        if text.strip():
-            log.info("doc_eval_agent: fetched docx text (%d chars) from %s", len(text), url[:80])
-            return text.strip()
-        log.warning("doc_eval_agent: docx fetched but extracted no text from %s", url[:80])
-    except Exception as e:
-        log.warning("doc_eval_agent: could not fetch docx from %s: %s", url[:80], e)
-    return None
-
-
 def _fetch_transcript_from_s3(transcript_s3_key: str) -> str | None:
     """Download transcript text from the artifacts S3 bucket."""
     if not transcript_s3_key:
@@ -149,28 +111,45 @@ def _fetch_transcript_from_s3(transcript_s3_key: str) -> str | None:
     return None
 
 
-def _fetch_document_text(url: str) -> str | None:
-    """Fetch document text for any supported type: PDF or docx.
-    Tries each semicolon-separated URL in order; returns first successful result."""
+def _read_source_from_backend(url: str) -> tuple[str | None, int | None]:
+    """Read the extraction's cached source text from the backend.
+
+    The extraction agent (`bubble/document_agent.py`) ingested the source
+    under the deterministic `doc_uuid_for(url)` with a 30-day TTL. We derive
+    the same uuid and read back the stitched text via `document_text(uuid)` —
+    exact same bytes the extraction agent saw. No NAIC round-trip, no WAF.
+
+    Compound (semicolon-separated) URLs are handled per-component; first
+    successful read wins. Returns (text, backend_document_id). If the backend
+    returns nothing for every component (TTL expired, never ingested), both
+    are None and the caller flags source_unavailable.
+    """
     if not url:
-        return None
+        return None, None
+    from bubble.doc_extraction_ingest import doc_uuid_for, document_text
     candidates = [u.strip() for u in url.split(";") if u.strip()]
     for candidate in candidates:
-        lower = candidate.lower().split("?")[0]
-        if lower.endswith(".pdf"):
-            text = _fetch_single_pdf(candidate)
-        elif any(lower.endswith(ext) for ext in (".docx", ".doc")):
-            text = _fetch_docx_text(candidate)
-        else:
+        try:
+            uuid = doc_uuid_for(candidate)
+            src = document_text(uuid)
+        except Exception as e:
+            log.warning(
+                "doc_eval_agent: backend document_text(%s) failed for %s: %s",
+                uuid[:12], candidate[:80], e,
+            )
             continue
+        text = (src.get("text") or "").strip()
         if text:
-            return text
-    return None
-
-
-def _fetch_pdf_text(url: str) -> str | None:
-    """Fetch PDF text — kept for call-site compatibility. Use _fetch_document_text for new code."""
-    return _fetch_document_text(url)
+            log.info(
+                "doc_eval_agent: read source from backend uuid=%s chars=%d doc_id=%s for %s",
+                uuid[:12], len(text), src.get("document_id"), candidate[:80],
+            )
+            return text, src.get("document_id")
+        log.info(
+            "doc_eval_agent: backend has no text for uuid=%s (TTL expired / never ingested) for %s",
+            uuid[:12], candidate[:80],
+        )
+    return None, None
 
 
 _ALERT_INCLUDE_KEYS = {"organization", "alert_type", "event_title", "event_start_date_time", "source_url"}
@@ -251,21 +230,30 @@ def make_doc_eval_row_key(row: dict) -> str:
     return _k(url_slug)
 
 
+_INLINE_CHAR_LIMIT = 240_000  # mirror of bubble/document_agent.py — spec §103
+
+
 def _build_user_message(
     rows: list[dict],
     eval_row_keys: list[str],
     alert_row: dict | None = None,
-    before_html: str | None = None,
-    after_html: str | None = None,
     doc_text: str | None = None,
 ) -> str:
     """
     Build the QA agent prompt for one or more agenda item rows from the same extraction call.
 
-    The complete source document and before/after HTML snapshots are inlined
-    directly in the prompt — the agent does NOT search for them via
-    search_knowledge_base. search_knowledge_base reaches only the reference
-    collections (Chronicles, Newsreels, Guidelines, Proceedings, organizations).
+    Source + HTML are reached the SAME way the extraction agent reached them
+    (bubble/document_agent.py):
+
+    - Source: inlined under `=== SOURCE DOCUMENT ===`; when ≥ _INLINE_CHAR_LIMIT
+      chars the first 240 k are inlined with a truncation marker and the agent
+      gets a `search_source_document(query)` tool (wired by the caller).
+    - Before/after HTML: NOT inlined — ingested to the backend page-snapshot
+      namespaces (idempotent against the extraction's own upload) and added
+      to the agent's `search_knowledge_base` scope by the caller.
+    - If backend has no cached source text (TTL expired / never ingested),
+      the SOURCE DOCUMENT section is explicitly marked UNAVAILABLE instead
+      of being silently dropped.
     """
     first = rows[0]
     document_name = str(first.get("library_item_title") or first.get("document_title") or "N/A")
@@ -280,7 +268,8 @@ def _build_user_message(
         f"Document title: {document_name}",
         f"URL: {document_url}",
         "(The complete source document is inlined below under === SOURCE DOCUMENT ===. "
-        "Use search_knowledge_base only for reference collections — do NOT search for "
+        "Use search_knowledge_base for reference collections AND for the before/after "
+        "HTML snapshots of the page that triggered this extraction — do NOT search for "
         "the source document's own contents.)",
     ]
 
@@ -291,22 +280,46 @@ def _build_user_message(
             json.dumps(alert_context, indent=2, default=str),
         ]
 
-    # Inline before/after HTML so the grader can see page-level posting
-    # metadata (Updated: labels, link titles) that the WTA scored against.
-    if before_html or after_html:
-        parts.append("\n## Page Change Context (HTML snapshots the extraction was run against)")
-        if before_html:
-            parts += ["### BEFORE HTML (prior state)", before_html]
-        if after_html:
-            parts += ["### AFTER HTML (new state)", after_html]
-
-    # Inline the complete source document text.
+    # Inline the source document text with the same size-tiered handling as
+    # bubble/document_agent.py. When oversized, _run_agent_async wires a
+    # second tool `search_source_document(query)` scoped to this doc.
     if doc_text and doc_text.strip():
+        src_body = doc_text.strip()
+        src_total = len(src_body)
+        if src_total > _INLINE_CHAR_LIMIT:
+            inlined = src_body[:_INLINE_CHAR_LIMIT]
+            parts += [
+                f"\n## === SOURCE DOCUMENT — {document_name} ===",
+                f"(This document is {src_total:,} chars total. The first {_INLINE_CHAR_LIMIT:,} "
+                "chars are inlined below as authoritative, complete context for THIS portion. "
+                "For sections beyond this truncation point, use the search_source_document(query) "
+                "tool — it searches ONLY this document.)",
+                inlined,
+                f"\n[SOURCE TRUNCATED AT {_INLINE_CHAR_LIMIT:,} CHARS — "
+                f"{src_total - _INLINE_CHAR_LIMIT:,} chars remain. "
+                "Use search_source_document to retrieve them.]",
+            ]
+        else:
+            parts += [
+                f"\n## === SOURCE DOCUMENT — {document_name} ===",
+                "(This is the complete, authoritative source text. "
+                "Do NOT search for its contents — grade fields directly from this text.)",
+                src_body,
+            ]
+    else:
+        # Honest unavailable marker — the previous behavior silently dropped
+        # the section while still claiming it was "inlined below", which let
+        # the agent grade against nothing (or against unrelated HTML).
         parts += [
-            f"\n## === SOURCE DOCUMENT — {document_name} ===",
-            "(This is the complete, authoritative source text. "
-            "Do NOT search for its contents — grade fields directly from this text.)",
-            doc_text,
+            f"\n## === SOURCE DOCUMENT — UNAVAILABLE ===",
+            "The authoritative source text could not be loaded from the backend "
+            "knowledge base (TTL expired, never ingested, or backend unreachable). "
+            "DO NOT fabricate content from the alert context, the before/after HTML "
+            "search results, or reference-collection hits. Score any field that "
+            "depends on the source document body as `Partially Correct` with "
+            "reasoning `source_unavailable: cannot verify from backend-cached text`. "
+            "Fields derivable from the extraction row itself (schema shape, URL "
+            "format, obvious type tags) may still be scored normally.",
         ]
 
     # ORG_TREE_INJECTION_ENABLED gates whether the full org hierarchy is dumped
@@ -355,14 +368,20 @@ async def _run_agent_async(
     eval_row_keys: list[str],
     field_names: list[str] | None = None,
     trace_id: str | None = None,
+    oversized_source_document_id: int | None = None,
 ) -> dict:
     """Run the agents SDK inside an ALREADY-running event loop.
 
-    Uses the backend's /knowledge/search endpoint (via the HTTP client in
-    bubble.doc_extraction_ingest) as the agent's search tool. The source
-    document and before/after HTML snapshots are inlined into user_content
-    by the caller — search_knowledge_base reaches only the reference
-    collections (chronicles / newsreels / guidelines / orgs).
+    Tool wiring mirrors bubble/document_agent.py:
+    - `search_knowledge_base(query)` POSTs to /knowledge/search with the
+      caller-supplied namespaces (reference collections + the page-snapshot
+      namespaces the extraction wrote). The source document is in-prompt;
+      the source namespace is NOT in scope.
+    - When `oversized_source_document_id` is set (source body exceeded
+      _INLINE_CHAR_LIMIT and was truncated), a second tool
+      `search_source_document(query)` is wired that POSTs to /knowledge/search
+      scoped to the source's backend document_id — same pattern as
+      document_agent._run_with_pgvector.
     """
     from agents import Agent, Runner, ModelSettings, function_tool
     from agents.model_settings import Reasoning
@@ -370,12 +389,13 @@ async def _run_agent_async(
 
     @function_tool
     async def search_knowledge_base(query: str) -> str:
-        """Search the reference knowledge base (Chronicles, Newsreels, NAIC
-        Guidelines, proceedings, organizations) for context relevant to the QA.
-        The source document is already in your prompt — do NOT search for its
-        contents. Use this only to look up related prior Newsreels, Chronicle
-        Topics, calendar items, library items, or organization names. Returns
-        ranked hits with title, date, section, content."""
+        """Search the reference knowledge base and the page-change HTML
+        snapshots. The source document is already inlined in your prompt — do
+        NOT search for its contents. Use this for reference collections
+        (Chronicles, Newsreels, NAIC Guidelines, proceedings, organizations)
+        and for link metadata on the before/after HTML of the page that
+        triggered this extraction (Updated: labels, link titles, tab
+        context). Returns ranked hits with title, date, section, content."""
         try:
             resp = backend_search(
                 query,
@@ -430,10 +450,54 @@ async def _run_agent_async(
             lines.append("")
         return "\n".join(lines).rstrip()
 
+    agent_tools = [search_knowledge_base]
+    if oversized_source_document_id is not None:
+        @function_tool
+        async def search_source_document(query: str) -> str:
+            """Search inside the TRUNCATED source document.
+
+            The source document inlined in your prompt was too large to fit
+            whole; only the first portion is above. Use this tool to retrieve
+            specific sections from the rest of the document — call it with
+            the exact phrase or heading you need. Scoped to this one source
+            document only; no reference collections, no HTML snapshots.
+            Returns ranked hits with page numbers and chunk content."""
+            try:
+                resp = backend_search(
+                    query,
+                    [],  # empty namespaces — document_id scoping is exact-leg
+                    document_id=oversized_source_document_id,
+                    limit=10,
+                    trace_id=trace_id,
+                )
+            except Exception as e:
+                log.warning("search_source_document backend error: %s", e)
+                return f"(search failed: {e})"
+            results = resp.get("results") or []
+            _q_short = (query or "").replace("\n", " ")[:200]
+            log.info(
+                "search_source_document[doc_eval_agent] trace=%s doc_id=%s query=%r hits=%d",
+                str(trace_id)[:20] if trace_id else "-",
+                oversized_source_document_id,
+                _q_short,
+                len(results),
+            )
+            if not results:
+                return "No matching content found in the source document."
+            lines = []
+            for i, r in enumerate(results, start=1):
+                page_lo = r.get("page_no"); page_hi = r.get("page_end")
+                pages = f" pp.{page_lo}-{page_hi}" if page_lo and page_hi else (f" p.{page_lo}" if page_lo else "")
+                header = f"[{i}]{pages}"
+                content = str(r.get("content") or "").strip()
+                lines.append(header); lines.append(content); lines.append("")
+            return "\n".join(lines).rstrip()
+        agent_tools.append(search_source_document)
+
     agent = Agent(
         name=_CHAT_ID,
         instructions=system_prompt,
-        tools=[search_knowledge_base],
+        tools=agent_tools,
         model=model,
         model_settings=ModelSettings(
             reasoning=Reasoning(effort=reasoning_effort),
@@ -487,53 +551,64 @@ async def _run_agent_async(
 
 
 def _prepare_eval_args(rows: list[dict], alert_row: dict | None = None) -> dict:
-    """Synchronous prep for one evaluation group. Returns all args needed by the agent call."""
+    """Synchronous prep for one evaluation group. Returns all args needed by the agent call.
+
+    Mirrors bubble/document_agent.py:
+    - Source text: `_read_source_from_backend(url)` reads the extraction's
+      already-ingested, Docling-processed text via document_text(doc_uuid).
+    - Before/after HTML: `ingest_page_snapshots(acid, …)` idempotently
+      re-asserts the two page-snapshot namespaces the extraction wrote under.
+      Those namespaces are appended to the agent's search scope so the grader
+      reaches link metadata (Updated: labels, titles) the same way the
+      extraction did — no raw HTML in the prompt.
+    """
     system_prompt = _get_system_prompt()
     model = _get_model()
     reasoning_effort = _get_reasoning_effort()
 
     first = rows[0]
+    agent_call_id = str(first.get("agent_call_id") or "unknown").strip()
     is_transcript = first.get("extraction_source") == "transcript"
+    oversized_source_document_id: int | None = None
 
     if is_transcript:
+        # Transcripts live in our own S3 bucket, not NAIC — no WAF risk,
+        # extraction and QA both read from S3 directly.
         document_url = str(first.get("transcript_s3_key") or "")
-        vectorization_url = document_url
-        doc_text = _fetch_transcript_from_s3(vectorization_url) if vectorization_url else None
-        if not doc_text and vectorization_url:
-            from bubble.doc_extraction_ingest import arm_if_ready
-            if not arm_if_ready(vectorization_url):
-                log.info("doc_eval_agent: transcript S3 fetch failed and not in pgvector for %s", vectorization_url)
+        doc_text = _fetch_transcript_from_s3(document_url) if document_url else None
+        source_log_target = f"s3://{document_url}" if document_url else "(no transcript key)"
     else:
         document_url = str(first.get("library_item_url") or "")
-        # When library_item_url is compound, use the per-row specific URL for vectorization
-        # to avoid scoring this row against a different document's content.
+        # When library_item_url is compound, the per-row specific URL points
+        # at THIS row's document so we grade it against the right source.
         _specific = str(first.get("document_url_web_tracking_agent") or "").strip()
         vectorization_url = (
             _specific
             if (";" in document_url and _specific and _specific.upper() not in {"N/A", ""})
             else document_url
         )
-        doc_text = _fetch_document_text(vectorization_url) if vectorization_url and vectorization_url != "N/A" else None
-        if not doc_text and vectorization_url and vectorization_url != "N/A":
-            from bubble.doc_extraction_ingest import arm_if_ready
-            if not arm_if_ready(vectorization_url):
-                import time as _time
-                log.info("doc_eval_agent: document fetch failed and no cached namespace — retrying in 10s for %s", vectorization_url[:80])
-                _time.sleep(10)
-                doc_text = _fetch_document_text(vectorization_url)
+        if vectorization_url and vectorization_url.upper() not in {"N/A", ""}:
+            doc_text, oversized_source_document_id = _read_source_from_backend(vectorization_url)
+        else:
+            doc_text = None
+        source_log_target = vectorization_url[:80] if vectorization_url else "(no URL)"
 
     log.info(
-        "doc_eval_agent: document for vectorization agent_call_id=%s url=%s — %s",
-        first.get("agent_call_id", "unknown"),
-        vectorization_url[:80] if vectorization_url else "(no URL)",
-        f"{len(doc_text)} chars fetched" if doc_text else "FAILED — will use cached namespace if available",
+        "doc_eval_agent: source for QA agent_call_id=%s target=%s — %s",
+        agent_call_id, source_log_target,
+        f"{len(doc_text):,} chars inlined from backend-cached text"
+            if doc_text else "UNAVAILABLE — backend has no cached text for this URL",
     )
 
-    before_html, after_html = "", ""
+    # Before/after HTML: idempotently re-ingest to the SAME page-snapshot
+    # namespaces the extraction wrote. Same deterministic (acid, side) uuids
+    # → backend returns status=cached → zero re-indexing cost. Then the two
+    # returned namespace strings are appended to search_knowledge_base scope.
+    page_snapshot_namespaces: list[str] = []
     run_id = str(first.get("run_id") or "")
     target_id = str(first.get("target_id") or "")
     run_timestamp = first.get("run_timestamp")
-    if run_id and target_id and run_timestamp:
+    if agent_call_id != "unknown" and run_id and target_id and run_timestamp and not is_transcript:
         try:
             from storage.page_change_s3 import fetch_page_html
             if isinstance(run_timestamp, str):
@@ -541,18 +616,26 @@ def _prepare_eval_args(rows: list[dict], alert_row: dict | None = None) -> dict:
                 run_timestamp = datetime.fromisoformat(run_timestamp).timestamp()
             before_html, after_html = fetch_page_html(run_id, target_id, run_timestamp)
             if before_html or after_html:
-                log.info("doc_eval_agent: fetched page HTML (before=%d chars, after=%d chars) for run_id=%s", len(before_html), len(after_html), run_id)
+                from bubble.page_snapshot_ingest import ingest_page_snapshots
+                page_snapshot_namespaces = ingest_page_snapshots(
+                    agent_call_id, before_html or "", after_html or "",
+                )
+                log.info(
+                    "doc_eval_agent: page-snapshot namespaces armed for QA acid=%s count=%d",
+                    agent_call_id[:12], len(page_snapshot_namespaces),
+                )
         except Exception as e:
-            log.debug("doc_eval_agent: could not fetch page HTML: %s", e)
+            log.warning(
+                "doc_eval_agent: page snapshot setup failed for acid=%s: %s — proceeding without",
+                agent_call_id[:12], e,
+            )
 
     eval_row_keys = [make_doc_eval_row_key(row) for row in rows]
     user_message = _build_user_message(
         rows, eval_row_keys,
-        alert_row=alert_row, before_html=before_html, after_html=after_html,
+        alert_row=alert_row,
         doc_text=doc_text,
     )
-
-    agent_call_id = first.get("agent_call_id", "unknown")
 
     seen_fields: set[str] = set()
     field_names: list[str] = []
@@ -564,14 +647,16 @@ def _prepare_eval_args(rows: list[dict], alert_row: dict | None = None) -> dict:
 
     namespaces: list[str] | None = None
     if _pgvector_enabled():
-        # Reference namespaces only: the source document and before/after HTML
-        # are inlined in user_message above. Strip any document-extraction:* /
-        # page-snapshot:* that may be left in the DynamoDB config.
+        # Reference namespaces + the page-snapshot namespaces we just re-armed.
+        # Strip any document-extraction:* / page-snapshot:* left in the
+        # DynamoDB config (they're populated per-invocation, not via config).
+        # The source document namespace is NOT in scope — source is inlined.
         namespaces = [
             ns for ns in _get_pgvector_namespaces()
             if not str(ns).startswith("document-extraction:")
             and not str(ns).startswith("page-snapshot:")
         ]
+        namespaces.extend(page_snapshot_namespaces)
 
     return {
         "system_prompt": system_prompt,
@@ -583,6 +668,7 @@ def _prepare_eval_args(rows: list[dict], alert_row: dict | None = None) -> dict:
         "field_names": field_names,
         "namespaces": namespaces,
         "doc_text": doc_text,
+        "oversized_source_document_id": oversized_source_document_id,
         "trace_id": agent_call_id if agent_call_id != "unknown" else None,
     }
 
@@ -600,14 +686,18 @@ async def _run_group_async(rows: list[dict], prepared: dict) -> list[dict]:
 
     if namespaces is not None:
         log.info(
-            "doc_eval_agent: running (model=%s, ref_namespaces=%d) agent_call_id=%s rows=%d",
-            model, len(namespaces), agent_call_id, len(rows),
+            "doc_eval_agent: running (model=%s, ref+page_snapshot_namespaces=%d, oversized_source=%s) "
+            "agent_call_id=%s rows=%d",
+            model, len(namespaces),
+            prepared.get("oversized_source_document_id"),
+            agent_call_id, len(rows),
         )
         try:
             raw = await _run_agent_async(
                 system_prompt, user_message, model, reasoning_effort, namespaces,
                 eval_row_keys, field_names,
                 trace_id=prepared.get("trace_id"),
+                oversized_source_document_id=prepared.get("oversized_source_document_id"),
             )
             if not isinstance(raw, dict):
                 return [{"error": "Agent returned non-dict response"}]
