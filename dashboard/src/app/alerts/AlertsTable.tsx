@@ -2074,7 +2074,18 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
         <ContentGateModal
           row={contentGateRow}
           siblingRows={contentGateSiblings}
-          onClose={() => { setContentGateRow(null); setContentGateSiblings([]); refreshDraftIds(); }}
+          onClose={() => {
+            setContentGateRow(null);
+            setContentGateSiblings([]);
+            // Refresh twice — the modal's unmount flush POSTs the final draft
+            // state with `keepalive: true`, which returns immediately on the
+            // client while the server-side write is still in flight. A single
+            // synchronous refetch races and usually misses the fresh draft.
+            // The 2.5s follow-up catches it; the immediate call handles the
+            // common case where autosave already landed via normal debounce.
+            refreshDraftIds();
+            window.setTimeout(refreshDraftIds, 2500);
+          }}
           onFieldPatched={(fields) => {
             // Overlay per-sibling: the modal only operates on the clicked row's
             // library_item_url, so sibling rows sharing the call must not inherit
