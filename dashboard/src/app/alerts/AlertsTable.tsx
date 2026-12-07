@@ -1812,7 +1812,14 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                               setContentGateSiblings(cgSiblings);
                             };
 
-                            const hasDraft = draftKeys.has(rowDraftKey(row));
+                            // In consolidated groups the modal opens with the elected primary
+                            // (Materials-wins) which is NOT always the first row in the group,
+                            // but the button only renders on the first row. The draft is saved
+                            // under the primary's url slug — so `rowDraftKey(row)` (where row =
+                            // button's owner = first in group) can miss a draft that actually
+                            // exists on a sibling. Check every sibling's draft key so the badge
+                            // lights whenever ANY sibling has unsaved edits.
+                            const hasDraft = cgSiblings.some(s => draftKeys.has(rowDraftKey(s)));
                             if (hasDraft) {
                               return (
                                 <button
