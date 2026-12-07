@@ -48,6 +48,34 @@ _NOT_APPLICABLE = frozenset({
     "Other",
 })
 
+
+def _is_not_applicable(alert_type: str) -> bool:
+    """
+    Robust non-applicable check that tolerates agent punctuation / spelling drift.
+
+    The agent has emitted all of these variants historically (collectively ~1700
+    rows): "carousel" vs "carrousel", missing "the", embedded newlines, extra
+    whitespace, "No Alert", "Monitoring Issue". Strict set membership on the
+    exact string missed all of these and let them fall through to the dispatch
+    default — creating bogus Bubble sync actions on alerts the agent explicitly
+    labeled irrelevant.
+
+    Any alert_type that starts with "Alert not relevant" is treated as
+    non-applicable regardless of what follows.
+    """
+    if not alert_type:
+        return True
+    # Collapse internal whitespace (newlines, double spaces) before compare.
+    normalized = " ".join(alert_type.split())
+    if normalized in _NOT_APPLICABLE:
+        return True
+    low = normalized.lower()
+    if low.startswith("alert not relevant"):
+        return True
+    if low in ("no alert", "monitoring issue"):
+        return True
+    return False
+
 # Maps alert_type → (event_action, library_item_action, create_agenda_items)
 # "Preliminary" alerts fire when the web-tracking agent sees a draft or still-
 # settling change. They carry the same payload shape as the underlying type
@@ -96,6 +124,9 @@ _TYPE_MAP: dict[str, tuple[str | None, str | None, bool]] = {
     "New or Updated Report or Other Resource":  ("update", "create", False),
     "New Meeting Transcript Available":         ("update", "create", False),
     "New Article":                              (None,     "create", False),
+    "New Report":                               (None,     "create", False),
+    "New Memorandum":                           (None,     "create", False),
+    "New or Updated Minutes":                   (None,     "create", False),
     "Other":                                    ("update", "create", False),
 }
 
@@ -115,6 +146,9 @@ _LIBRARY_ITEM_TYPE: dict[str, str] = {
     "New or Updated Report or Other Resource":  "Publication",
     "New Meeting Transcript Available":         "Other",
     "New Article":                              "Publication",
+    "New Report":                               "Publication",
+    "New Memorandum":                           "Publication",
+    "New or Updated Minutes":                   "Publication",
     "Other":                                    "Publication",
 }
 
@@ -730,7 +764,7 @@ def classify_alert(alert: dict) -> BubbleSyncPlan:
     """
     alert_type = _str(alert.get("alert_type"))
 
-    if alert_type in _NOT_APPLICABLE:
+    if _is_not_applicable(alert_type):
         return BubbleSyncPlan(applicable=False)
 
     # Normalise "Preliminary — <X>" variants to their underlying type for
@@ -738,7 +772,14 @@ def classify_alert(alert: dict) -> BubbleSyncPlan:
     # original alert_type; only the dictionary lookups use the stripped form.
     normalized_type = _strip_preliminary(alert_type)
 
-    ev_action, lib_action, agenda = _TYPE_MAP.get(normalized_type, ("update", "create", False))
+    # Fallback for unknown types: library item only, NO event action.
+    # The old default ("update", "create", False) caused silent regressions —
+    # any unrecognised alert_type (e.g. "New Article" before 157e244, agent-
+    # invented types like "New Report" / "New Memorandum") spawned a bogus
+    # "NAIC | Relevant Topics TBD | Meeting" calendar event in the Content Gate
+    # because the executor's UPDATE→CREATE fallback kicked in when no Bubble
+    # event matched. Document-flavoured defaults are much safer for unknowns.
+    ev_action, lib_action, agenda = _TYPE_MAP.get(normalized_type, (None, "create", False))
 
     # Suppress event action if the agent reported no associated event
     if ev_action is not None:
