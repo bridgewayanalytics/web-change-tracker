@@ -2261,37 +2261,30 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
             const canonicalByKey = new Map(
               (topicList ?? []).map(o => [normalizeTopicKey(o.name), o.name])
             );
+            // Agent-emitted topics that have no fuzzy/canonical match against the
+            // live Bubble chronicletopic list are dropped silently. Rationale:
+            // the user asked (2026-12-07) to leave the field blank when there's
+            // no semantic match rather than pre-populating the input with a
+            // non-existent topic the user would have to manually delete. Only
+            // the matched, canonicalised names survive — so the SearchableCombobox
+            // pre-selects nothing when the agent's topic string is unknown, and
+            // the user can pick a real Bubble topic from the dropdown.
+            //
+            // While the list is still loading we pass topics through unchanged
+            // so the UI doesn't flash an empty state mid-load.
             const canonicalizeTopics = (topics: string[] | undefined): string[] => {
-              if (!topicsLoaded || !topics) return topics ?? [];
-              return topics.map(t => lookupTopicWithArticle(canonicalByKey, t) ?? t);
-            };
-            const unresolvedTopics = (topics: string[] | undefined): string[] =>
-              !topicsLoaded || !topics ? []
-                : topics.filter(t => {
-                    const name = String(t).trim();
-                    return name && lookupTopicWithArticle(canonicalByKey, name) === undefined;
-                  });
-            const renderTopicWarning = (topics: string[] | undefined) => {
-              const missing = unresolvedTopics(topics);
-              if (missing.length === 0) return null;
-              return (
-                <div className="px-3 py-1.5 bg-amber-50 border-b border-amber-200 text-[10.5px] text-amber-700">
-                  <div className="flex items-start gap-1.5">
-                    <span className="text-amber-500 flex-shrink-0">⚠</span>
-                    <div className="min-w-0">
-                      <span className="font-semibold">
-                        {missing.length} chronicle topic{missing.length > 1 ? "s" : ""} not found
-                        <span className="font-normal text-amber-600"> — &quot;Calendar Events with no Topic&quot; fallback will be used</span>
-                      </span>
-                      <div className="mt-0.5 space-y-0.5">
-                        {missing.map(n => (
-                          <div key={n} className="font-mono text-[10px] truncate text-amber-500">→ {n}</div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              );
+              if (!topicsLoaded) return topics ?? [];
+              if (!topics) return [];
+              const out: string[] = [];
+              const seen = new Set<string>();
+              for (const t of topics) {
+                const canonical = lookupTopicWithArticle(canonicalByKey, t);
+                if (canonical === undefined) continue;   // no semantic match → drop
+                if (seen.has(canonical)) continue;
+                seen.add(canonical);
+                out.push(canonical);
+              }
+              return out;
             };
             // Neutral card title — each mini-card carries its own NEW/EXISTING badge.
             const headerLabel = `${totalCount} Agenda Item${totalCount !== 1 ? "s" : ""}`;
@@ -2414,7 +2407,6 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
                           >×</button>
                         )}
                       </div>
-                      {renderTopicWarning(topics)}
                       <div className="px-3 py-2">
                         <FieldTable
                           fields={itemFields}
@@ -2473,7 +2465,6 @@ export function ContentGateModal({ row, siblingRows, onClose, onFieldPatched }: 
                           >×</button>
                         )}
                       </div>
-                      {renderTopicWarning(topics)}
                       <div className="px-3 py-2">
                         <FieldTable
                           fields={itemFields}
