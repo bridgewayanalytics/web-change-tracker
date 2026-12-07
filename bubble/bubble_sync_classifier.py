@@ -95,6 +95,7 @@ _TYPE_MAP: dict[str, tuple[str | None, str | None, bool]] = {
     "Updated Effective Date":                   ("update", "update", False),
     "New or Updated Report or Other Resource":  ("update", "create", False),
     "New Meeting Transcript Available":         ("update", "create", False),
+    "New Article":                              (None,     "create", False),
     "Other":                                    ("update", "create", False),
 }
 
@@ -113,6 +114,7 @@ _LIBRARY_ITEM_TYPE: dict[str, str] = {
     "Updated Effective Date":                   "Existing Requirements & Guidance",
     "New or Updated Report or Other Resource":  "Publication",
     "New Meeting Transcript Available":         "Other",
+    "New Article":                              "Publication",
     "Other":                                    "Publication",
 }
 
