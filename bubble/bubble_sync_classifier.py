@@ -571,13 +571,23 @@ def enrich_with_doc_extraction(bubble_action: dict, extraction: dict) -> None:
     # Existing/Updated items are always kept (need to be linked to the event).
     # New items are kept only when they have real chronicle topics — procedural
     # items like "Consider adoption of minutes" have Chronicle N/A and are skipped.
-    if bubble_action.get("agenda_items") and extracted:
-        filtered = [
-            item for item in extracted
-            if item.get("status", "") in ("Existing", "Updated") or item.get("chronicle_topics")
-        ]
-        if filtered:
-            bubble_action["agenda_item_previews"] = [
+    #
+    # For single-document siblings (library-item-only, no agenda detail), fall
+    # back to synthesising a SINGLE preview from the doc extraction's own
+    # library_item_title + per-sibling agenda_item_title_official /
+    # agenda_item_standardized_id arrays. Each doc_extraction row is already
+    # scoped to one library_item_url, so these arrays carry the correct
+    # per-sibling data. Without this fallback, every sibling's previews got
+    # repopulated from the page-change agent's shared alert-wide array →
+    # first-sibling-wins leak.
+    if bubble_action.get("agenda_items"):
+        _prev_from_extracted = []
+        if extracted:
+            filtered = [
+                item for item in extracted
+                if item.get("status", "") in ("Existing", "Updated") or item.get("chronicle_topics")
+            ]
+            _prev_from_extracted = [
                 {
                     "title": item.get("title", ""),
                     "status": item.get("status", "New"),
@@ -587,6 +597,53 @@ def enrich_with_doc_extraction(bubble_action: dict, extraction: dict) -> None:
                 }
                 for item in filtered
             ]
+        if _prev_from_extracted:
+            bubble_action["agenda_item_previews"] = _prev_from_extracted
+        else:
+            # Library-item-only fallback — synthesise ONE preview from the
+            # per-sibling doc_extraction's library_item_title + agenda_item_*
+            # arrays. Each doc_extraction row is scoped to a single
+            # library_item_url, so these fields are inherently per-sibling.
+            # Only triggers when `_build_agenda_previews(alert)` produced no
+            # previews from the alert dict (which would be the alert-shared
+            # array that leaks across siblings when the agent emitted it at
+            # the page level). If `_build_agenda_previews` already produced
+            # per-item previews from the alert (meeting-with-multi-agenda
+            # case), leave them — they come from the agent's own output.
+            existing_previews = bubble_action.get("agenda_item_previews") or []
+            if not existing_previews:
+                syn_title = str(
+                    extraction.get("library_item_title")
+                    or extraction.get("document_title")
+                    or ""
+                ).strip()
+                if syn_title and syn_title.lower() not in _DOC_NA:
+                    off_arr = extraction.get("agenda_item_title_official") or []
+                    std_arr = extraction.get("agenda_item_standardized_id") or []
+                    off_first = off_arr[0] if isinstance(off_arr, list) and off_arr and isinstance(off_arr[0], dict) else {}
+                    std_first = std_arr[0] if isinstance(std_arr, list) and std_arr and isinstance(std_arr[0], dict) else {}
+                    syn_official = str(off_first.get("official_title") or "").strip()
+                    syn_ref = str(std_first.get("standardized_id") or "").strip()
+                    syn_status = str(off_first.get("status") or std_first.get("status") or "New").strip() or "New"
+                    raw_topic = extraction.get("chronicle_topic")
+                    syn_topics: list[str] = []
+                    if isinstance(raw_topic, list):
+                        for t in raw_topic:
+                            t_str = str(t).strip()
+                            if t_str and t_str.lower() not in _DOC_NA:
+                                syn_topics.append(t_str)
+                    elif isinstance(raw_topic, str) and raw_topic.strip().lower() not in _DOC_NA:
+                        for t in re.split(r'\s*[;|]\s*', raw_topic.strip()):
+                            t = t.strip()
+                            if t and t.lower() not in _DOC_NA:
+                                syn_topics.append(t)
+                    bubble_action["agenda_item_previews"] = [{
+                        "title": syn_title,
+                        "status": syn_status,
+                        "chronicle_topics": syn_topics,
+                        "official_title": "" if syn_official.lower() in _DOC_NA else syn_official,
+                        "reference_id": "" if syn_ref.lower() in _DOC_NA else syn_ref,
+                    }]
 
     lp = bubble_action.get("library_item_preview")
     if not isinstance(lp, dict):
