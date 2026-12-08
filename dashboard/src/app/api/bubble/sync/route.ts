@@ -88,6 +88,10 @@ export async function GET(request: NextRequest) {
 // Calls Eidarix workflow endpoints directly — no Lambda intermediary.
 export async function POST(request: NextRequest) {
   try {
+    // library_item_url is accepted but currently ignored — multi-doc wiring is
+    // still in Phase 2. The executor still scopes by library_item_url under
+    // the hood (for syncAlert) so Phase 2 can switch to passing it without an
+    // API contract change on the client side.
     const body = await request.json() as { agent_call_id?: string; action?: string; skip_validation?: boolean; library_item_url?: string };
     const { agent_call_id, action = "all", skip_validation = false, library_item_url } = body;
     console.info("[bubble/sync POST] agent_call_id=%s action=%s library_item_url=%s skip_validation=%s", agent_call_id, action, library_item_url ?? "(none)", skip_validation);

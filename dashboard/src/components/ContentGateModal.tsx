@@ -1311,16 +1311,12 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
 
   const agentCallId   = String(row.agent_call_id ?? "");
   const storedAgendaItems = ((bubbleAction?.agenda_item_previews ?? []) as AgendaItemPreview[]);
-
-  // Multi-doc Content Gate (Phase 1): secondary library-item cards for the
-  // consolidated group's other siblings. The primary `row` is already rendered
-  // as the fully-editable Library Item card below. These secondaries carry
-  // documents that share the same event but aren't the elected primary — they
-  // show as collapsed cards that the user can expand to inspect, then publish
-  // individually. See AlertsTable.getLibrarySiblings() for the dedup rule.
-  const primaryLibUrl = String(row.library_item_url ?? "").trim();
-  const secondaryLibrarySiblings: AlertRow[] = (librarySiblings ?? [])
-    .filter(r => String(r.library_item_url ?? "").trim() && String(r.library_item_url ?? "").trim() !== primaryLibUrl);
+  // Multi-doc Content Gate: the deduped + ordered list of library-item sibling
+  // rows carried into the modal. Phase 2 will render each as its own full
+  // card (field table, agenda items, publish) stacked top-to-bottom with the
+  // most-recent one expanded by default. Passed from AlertsTable.getLibrarySiblings().
+  // Reference it to silence the unused-prop lint until Phase 2 wiring lands.
+  void librarySiblings;
 
   // Live doc extraction rows for this alert's library item — fetched async on open.
   // When bubble_action.agenda_item_previews is empty (page_change_agent returned N/A from HTML),
@@ -1428,14 +1424,6 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
   const [deletedExistingIndices, setDeletedExistingIndices] = useState<Set<number>>(new Set());
   const [libItemDeleted, setLibItemDeleted] = useState<boolean>(false);
   const [eventDeleted, setEventDeleted] = useState<boolean>(false);
-  // Phase 1 multi-doc Content Gate: per-secondary-library-item publish status
-  // and the Bubble IDs we've collected from them. Keyed by library_item_url.
-  // `status`: idle | syncing | done | error. `error` carries the error text when
-  // status === "error". `bubbleLibraryItemId` is stamped when Bubble returns OK.
-  type SecondaryLibStatus = { status: "idle" | "syncing" | "done" | "error"; error?: string; bubbleLibraryItemId?: string };
-  const [secondaryLibStatuses, setSecondaryLibStatuses] = useState<Record<string, SecondaryLibStatus>>({});
-  const setSecondaryStatus = (url: string, next: SecondaryLibStatus) =>
-    setSecondaryLibStatuses(prev => ({ ...prev, [url]: next }));
   // Per-item edit state: index → { Bubble field label → value }
   const [agendaItemEdits, setAgendaItemEdits] = useState<Record<number, Record<string, string>>>({});
   // Backwards compat: title shortcut (reads from the structured map)
@@ -1913,45 +1901,6 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
     if (!resp.ok) throw Object.assign(new Error(String(data.error ?? "Sync failed")), { isValidation: resp.status === 400 && !data.ok, data });
     if (!data.ok) throw new Error(String(data.error ?? "Sync failed"));
     return data;
-  }
-
-  // Phase 1 multi-doc Content Gate — publish a secondary library-item sibling
-  // using its own agent-generated preview (no user edits for Phase 1).
-  // Scopes the sync to the sibling's library_item_url so the executor picks
-  // the right row even though every sibling shares the primary's agent_call_id.
-  async function publishSecondaryLibItem(sib: AlertRow) {
-    const url = String(sib.library_item_url ?? "").trim();
-    if (!url) return;
-    setSecondaryStatus(url, { status: "syncing" });
-    try {
-      const resp = await fetch("/api/bubble/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          agent_call_id: agentCallId,
-          action: "library_item",
-          library_item_url: url,
-          // Skip the top-level org validation popup — each sibling publishes the
-          // same event/orgs via the per-URL-scoped library item, so the popup would
-          // repeat for every sibling. The primary publish already surfaces org issues.
-          skip_validation: true,
-        }),
-      });
-      const data = await resp.json() as Record<string, unknown>;
-      if (!resp.ok || !data.ok) {
-        const err = String(data.error ?? `Sync failed (HTTP ${resp.status})`);
-        setSecondaryStatus(url, { status: "error", error: err });
-        return;
-      }
-      const libId = data.bubble_library_item_id ? String(data.bubble_library_item_id) : undefined;
-      if (!libId) {
-        setSecondaryStatus(url, { status: "error", error: "No bubble_library_item_id returned from Eidarix" });
-        return;
-      }
-      setSecondaryStatus(url, { status: "done", bubbleLibraryItemId: libId });
-    } catch (err) {
-      setSecondaryStatus(url, { status: "error", error: err instanceof Error ? err.message : String(err) });
-    }
   }
 
   async function handlePublishEvent(skipValidation = false) {
@@ -2563,89 +2512,6 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
             </div>
             );
           })()}
-
-          {/* Phase 1 multi-doc Content Gate — secondary library-item siblings.
-              Rendered as collapsed cards above the primary library-item card.
-              Each has its own "Create in Bubble" button scoped to its own
-              library_item_url, using the agent-generated preview as-is
-              (no inline editing in Phase 1). */}
-          {secondaryLibrarySiblings.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider px-1">
-                Additional Library Items ({secondaryLibrarySiblings.length})
-              </div>
-              {secondaryLibrarySiblings.map((sib) => {
-                const sibUrl = String(sib.library_item_url ?? "").trim();
-                const sibBa = sib.bubble_action as Record<string, unknown> | null | undefined;
-                const sibLp = (sibBa?.library_item_preview ?? {}) as Record<string, unknown>;
-                const sibTitle = String(sibLp.title ?? sib.library_item_title ?? "(untitled)");
-                const sibType = String(sibLp.type ?? "");
-                const sibFileName = String(sibLp.filename ?? sib.library_item_file_name ?? "");
-                const sibAction = String(sibBa?.library_item ?? "create");
-                const stat = secondaryLibStatuses[sibUrl] ?? { status: "idle" as const };
-                const alreadySynced = !!sib.bubble_library_item_id || stat.status === "done";
-                const sibAlertType = String(sib.alert_type ?? "");
-                return (
-                  <details key={sibUrl} className="group rounded-md border border-blue-100 bg-white">
-                    <summary className="flex items-center gap-2 px-3 py-2 cursor-pointer select-none hover:bg-blue-50 rounded-md text-[11px]">
-                      <span className="text-gray-400 group-open:rotate-90 transition-transform text-[10px]">▶</span>
-                      <span className="text-[9px] font-medium bg-purple-100 text-purple-700 rounded px-1.5 py-0.5 uppercase tracking-wider">Library Item</span>
-                      <span className="text-[9px] font-medium bg-gray-100 text-gray-600 rounded px-1.5 py-0.5 uppercase">{sibAction}</span>
-                      {sibAlertType && (
-                        <span className="text-[9px] text-gray-500 italic truncate">{sibAlertType}</span>
-                      )}
-                      <span className="flex-1 truncate text-gray-800 font-medium" title={sibTitle}>{sibTitle}</span>
-                      {alreadySynced && (
-                        <span className="text-[10px] font-medium text-green-600 whitespace-nowrap">✓ Published</span>
-                      )}
-                      {stat.status === "syncing" && (
-                        <span className="text-[10px] font-medium text-blue-600 whitespace-nowrap">⟳ Syncing…</span>
-                      )}
-                      {stat.status === "error" && (
-                        <span className="text-[10px] font-medium text-red-600 whitespace-nowrap">✕ Error</span>
-                      )}
-                    </summary>
-                    <div className="px-3 py-2 border-t border-blue-100 bg-gray-50/50 space-y-1 text-[11px]">
-                      {sibUrl && (
-                        <div className="flex gap-2">
-                          <span className="text-gray-500 w-20 flex-shrink-0">URL</span>
-                          <a href={sibUrl} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline break-all">{sibUrl}</a>
-                        </div>
-                      )}
-                      {sibType && (
-                        <div className="flex gap-2">
-                          <span className="text-gray-500 w-20 flex-shrink-0">Type</span>
-                          <span className="text-gray-800">{sibType}</span>
-                        </div>
-                      )}
-                      {sibFileName && (
-                        <div className="flex gap-2">
-                          <span className="text-gray-500 w-20 flex-shrink-0">File</span>
-                          <span className="text-gray-800 break-all">{sibFileName}</span>
-                        </div>
-                      )}
-                      {stat.status === "error" && stat.error && (
-                        <div className="mt-2 text-red-700 bg-red-50 border border-red-200 rounded px-2 py-1.5 leading-relaxed">
-                          {stat.error}
-                        </div>
-                      )}
-                      {!alreadySynced && (
-                        <div className="flex justify-end pt-2">
-                          <button
-                            onClick={() => publishSecondaryLibItem(sib)}
-                            disabled={stat.status === "syncing"}
-                            className="text-[11px] font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-md px-3 py-1.5 transition-colors"
-                          >
-                            {stat.status === "syncing" ? "Publishing…" : sibAction === "update" ? "Update in Bubble" : "Create in Bubble"}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </details>
-                );
-              })}
-            </div>
-          )}
 
           {libAction && (libItemDeleted
             ? (
