@@ -1081,9 +1081,17 @@ export async function syncAlert(
   agentCallId: string,
   action: string,
   rows: Record<string, unknown>[],
+  // Optional per-sibling scope. When set, only the row matching both
+  // agent_call_id AND library_item_url is published — necessary for the
+  // multi-document Content Gate where several sibling rows share the same
+  // agent_call_id but each has its own library_item_url. Backward compatible:
+  // omitted → first row with matching agent_call_id (previous behavior).
+  libraryItemUrlScope?: string,
 ): Promise<SyncResult> {
-  const row = rows.find(r => r.agent_call_id === agentCallId);
-  if (!row) return { ok: false, error: `no row for agent_call_id=${agentCallId}` };
+  const row = libraryItemUrlScope
+    ? rows.find(r => r.agent_call_id === agentCallId && r.library_item_url === libraryItemUrlScope)
+    : rows.find(r => r.agent_call_id === agentCallId);
+  if (!row) return { ok: false, error: `no row for agent_call_id=${agentCallId}${libraryItemUrlScope ? ` library_item_url=${libraryItemUrlScope}` : ""}` };
 
   const plan = row.bubble_action as Record<string, unknown> | undefined;
   if (!plan) return { ok: false, error: "no bubble_action on row — run backfill_bubble_action.py" };

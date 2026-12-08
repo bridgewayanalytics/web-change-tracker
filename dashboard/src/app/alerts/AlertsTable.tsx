@@ -1117,6 +1117,11 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
   // Carries library-item cards into the consolidated modal; always contains the
   // primary row itself at index 0 so a single-row group works unchanged.
   const [contentGateSiblings, setContentGateSiblings] = useState<AlertRow[]>([]);
+  // Deduped + ordered subset of contentGateSiblings that propose a library-item
+  // action. Phase 1 of the multi-doc content gate — the modal renders one
+  // collapsible library-item card per entry here. See getLibrarySiblings()
+  // below for the dedup rule (same-generation A&M-over-Agenda).
+  const [contentGateLibrarySiblings, setContentGateLibrarySiblings] = useState<AlertRow[]>([]);
 
   // ── Pagination ─────────────────────────────────────────────────────────────
   const PAGE_SIZE = 50;
@@ -1679,6 +1684,57 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                   return materials ?? clicked;
                 };
                 const primaryCgRow = electPrimary(cgSiblings, row);
+
+                // getLibrarySiblings — returns the library-item rows to render in
+                // the Content Gate. Phase 1 of the multi-doc content gate: when a
+                // consolidated group contains multiple distinct library-item
+                // publications for the same event, we want each one to appear as
+                // its own card instead of only the elected primary.
+                //
+                // Dedup rule (same alert-generation only): if the group has both
+                // "<X> Agenda" and "<X> Agenda & Materials" (where <X> is "New"
+                // or "Updated"), drop the plain-Agenda one because A&M carries
+                // everything the Agenda sibling does. Mixed generations (e.g.
+                // "New Agenda" + "Updated Agenda & Materials") don't dedup —
+                // both are kept.
+                //
+                // Order: run_timestamp desc so the newest row is on top (which
+                // the modal will render expanded by default).
+                const getLibrarySiblings = (sibs: AlertRow[]): AlertRow[] => {
+                  // Keep only rows that actually propose a library-item action
+                  const libRows = sibs.filter(s => {
+                    const ba = s.bubble_action as Record<string, unknown> | null | undefined;
+                    return !!(ba?.library_item);
+                  });
+                  if (libRows.length <= 1) return libRows;
+                  // Classify each sibling's alert_type after stripping "Preliminary."
+                  // Mirrors bubble_sync_classifier._strip_preliminary() on the Python side.
+                  const strip = (s: string): string => s
+                    .replace(/\s*[—–\-.:]?\s*Preliminary\s*[—–\-.:]?\s*/gi, " ")
+                    .replace(/\s{2,}/g, " ")
+                    .trim() || "New Materials";
+                  const toDrop = new Set<AlertRow>();
+                  const byTypeKey = new Map<string, AlertRow>();
+                  for (const r of libRows) {
+                    const normalized = strip(String(r.alert_type ?? ""));
+                    byTypeKey.set(normalized.toLowerCase(), r);
+                  }
+                  // Same-generation A&M-over-Agenda dedup
+                  for (const gen of ["new", "updated"] as const) {
+                    const agenda   = byTypeKey.get(`${gen} agenda`);
+                    const agendaMat = byTypeKey.get(`${gen} agenda & materials`);
+                    if (agenda && agendaMat) toDrop.add(agenda);
+                  }
+                  const kept = libRows.filter(r => !toDrop.has(r));
+                  // Sort by run_timestamp desc; stable fallback to array order
+                  return kept.slice().sort((a, b) => {
+                    const ta = String(a.run_timestamp ?? "");
+                    const tb = String(b.run_timestamp ?? "");
+                    if (ta === tb) return 0;
+                    return ta < tb ? 1 : -1;
+                  });
+                };
+                const librarySiblings = getLibrarySiblings(cgSiblings);
                 // Visual grouping — bolder gray-900 frame when 2+ rows share the cgKey.
                 // Matches the weight of the existing row borders so the group reads as
                 // a cohesive unit rather than a soft tint.
@@ -1810,6 +1866,7 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
                             const openGate = () => {
                               setContentGateRow(primaryEffectiveRow);
                               setContentGateSiblings(cgSiblings);
+                              setContentGateLibrarySiblings(librarySiblings);
                             };
 
                             // In consolidated groups the modal opens with the elected primary
@@ -2081,9 +2138,11 @@ export function AlertsTable({ rows, onAccepted, schemaVersion = 0, hasQaScoreFil
         <ContentGateModal
           row={contentGateRow}
           siblingRows={contentGateSiblings}
+          librarySiblings={contentGateLibrarySiblings}
           onClose={() => {
             setContentGateRow(null);
             setContentGateSiblings([]);
+            setContentGateLibrarySiblings([]);
             // Refresh twice — the modal's unmount flush POSTs the final draft
             // state with `keepalive: true`, which returns immediately on the
             // client while the server-side write is still in flight. A single

@@ -88,13 +88,19 @@ export async function GET(request: NextRequest) {
 // Calls Eidarix workflow endpoints directly — no Lambda intermediary.
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json() as { agent_call_id?: string; action?: string; skip_validation?: boolean };
-    const { agent_call_id, action = "all", skip_validation = false } = body;
-    console.info("[bubble/sync POST] agent_call_id=%s action=%s skip_validation=%s", agent_call_id, action, skip_validation);
+    const body = await request.json() as { agent_call_id?: string; action?: string; skip_validation?: boolean; library_item_url?: string };
+    const { agent_call_id, action = "all", skip_validation = false, library_item_url } = body;
+    console.info("[bubble/sync POST] agent_call_id=%s action=%s library_item_url=%s skip_validation=%s", agent_call_id, action, library_item_url ?? "(none)", skip_validation);
     if (!agent_call_id) return NextResponse.json({ error: "agent_call_id required" }, { status: 400 });
 
     const rows = await loadRows();
-    const row = rows.find(r => r.agent_call_id === agent_call_id);
+    // Scope row lookup by library_item_url when provided — required for the
+    // multi-document Content Gate where sibling rows share an agent_call_id
+    // but target different library items. Backward compatible: without the
+    // scope, the first matching row wins (previous behaviour).
+    const row = library_item_url
+      ? rows.find(r => r.agent_call_id === agent_call_id && r.library_item_url === library_item_url)
+      : rows.find(r => r.agent_call_id === agent_call_id);
     if (!row) return NextResponse.json({ error: "row not found" }, { status: 404 });
 
     const plan = row.bubble_action as Record<string, unknown> | null | undefined;
@@ -117,14 +123,16 @@ export async function POST(request: NextRequest) {
     // Mark "syncing" optimistically for full syncs so the badge updates immediately
     if (action === "all") {
       for (const r of rows) {
-        if (r.agent_call_id === agent_call_id) r.bubble_sync_status = "syncing";
+        if (r.agent_call_id === agent_call_id && (!library_item_url || r.library_item_url === library_item_url)) {
+          r.bubble_sync_status = "syncing";
+        }
       }
       await saveRows(rows);
     }
 
     // Execute sync directly against Eidarix — no Lambda
-    console.info("[bubble/sync] syncing agent_call_id=%s action=%s", agent_call_id, action);
-    const result = await syncAlert(agent_call_id, action, rows);
+    console.info("[bubble/sync] syncing agent_call_id=%s action=%s library_item_url=%s", agent_call_id, action, library_item_url ?? "(none)");
+    const result = await syncAlert(agent_call_id, action, rows, library_item_url);
 
     // Save the mutated rows (syncAlert patches them in-place)
     await saveRows(rows);
