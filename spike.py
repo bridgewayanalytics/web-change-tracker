@@ -1904,6 +1904,14 @@ def _run_pipeline_agents(change_events: list[dict], run_id: str = "") -> None:
     # When PAGE_CHANGE_AGENT_ENABLED, run LLM agent on each changed event and
     # merge agent-extracted by_type data into the change event before payload building.
     if PAGE_CHANGE_AGENT_ENABLED:
+        # Cross-target same-run dedup set for "New Article" alerts. The set is
+        # mutated by article_dedup.dedup_article_alerts on every per-target
+        # call; a URL that fires on naic.newsroom and later on
+        # naic.resource_center within the same run gets the second firing
+        # reclassified as carousel/reordering. Per-target history across
+        # runs is loaded/saved inside the helper. See bubble/article_dedup.py.
+        _run_seen_article_urls: set[str] = set()
+        from bubble.article_dedup import dedup_article_alerts as _dedup_articles
         for ev in change_events:
             if "error" in ev or ev.get("cloudflare_blocked"):
                 continue
@@ -1937,6 +1945,11 @@ def _run_pipeline_agents(change_events: list[dict], run_id: str = "") -> None:
                              pgvector_used=_pgvector_available,
                              real_alert_count=len(agent_alerts))
             if agent_alerts:
+                # Reclassify "New Article" alerts whose URL we've seen before on
+                # this target (slider rotation — Pattern B) or on another
+                # target in this same run (newsroom↔resource_center overlap —
+                # Pattern A). Mutates alerts in place. See bubble/article_dedup.py.
+                _dedup_articles(agent_alerts, _ev_target_id, _run_seen_article_urls)
                 # Store the list of alert dicts for downstream storage
                 ev["__agent_output"] = agent_alerts
                 # Use first alert for by_type merging and metadata (backward compat)
