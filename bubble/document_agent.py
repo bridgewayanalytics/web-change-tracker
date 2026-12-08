@@ -900,12 +900,20 @@ def should_run_for_alert(agent_output: dict) -> bool:
     The alert_type is advisory for downstream classification; extraction
     eligibility is determined by whether a document URL exists.
 
+    One exception: alerts carrying a `__dedup_source` stamp from
+    `bubble.article_dedup` are known carousel re-surfacing or same-run
+    target overlaps — they were already extracted upstream for the same URL,
+    so re-extracting is pure cost. Skip them here (the stamped alert row
+    still lands in alerts_table.jsonl for auditing).
+
     Previously (pre 2026-11-17) this gated on DOCUMENT_ALERT_TYPES membership
     plus a regex-based "Preliminary — <type>" prefix strip. That approach
     silently dropped documents whenever the agent used a new alert_type
     variant the frozenset didn't know about — most recently all the
     Preliminary-suffix and em-dash variations introduced on 2026-11-13.
     """
+    if agent_output.get("__dedup_source"):
+        return False
     url = str(agent_output.get("library_item_url") or "").strip().upper()
     if url and url not in _NA_URL_VALUES:
         return True
