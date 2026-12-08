@@ -1315,6 +1315,18 @@ interface LibraryItemAndAgendaCardProps {
   agentCallId: string;
   defaultExpanded: boolean;
   isOnlyCard: boolean;                         // when true, render directly (no <details> wrapper)
+  // ── Multi-doc agenda-dedup props (Phase 2.1 — 2026-12-08) ──
+  // The pipeline puts the same page-level agenda_item_previews on every
+  // sibling row in a consolidated group (agenda is extracted at page scope,
+  // not per-library-item). Rendering the agenda section on every card would
+  // (a) duplicate the display, and (b) create N copies in Bubble if the user
+  // pressed "Create" on multiple cards. So only the first card owns the
+  // agenda section; secondaries hide it and read the completion signal from
+  // modal-level props.
+  isFirstCard: boolean;                        // true for the top/expanded sibling
+  hasAgendaAcrossGroup: boolean;               // whether ANY sibling has "New" agenda items
+  agendaReadyAcrossGroup: boolean;             // true once the first card created them
+  onAgendaItemsStamped: (ids: string[]) => void; // first card reports success → modal propagates IDs to siblings
   schemaLabels: Record<string, string> | null;
   bubbleOptions: BubbleOptionsMap;
   validation: ValidationResult | null | "loading";
@@ -1332,6 +1344,10 @@ function LibraryItemAndAgendaCard({
   agentCallId,
   defaultExpanded,
   isOnlyCard,
+  isFirstCard,
+  hasAgendaAcrossGroup,
+  agendaReadyAcrossGroup,
+  onAgendaItemsStamped,
   schemaLabels,
   bubbleOptions,
   validation,
@@ -1770,14 +1786,27 @@ function LibraryItemAndAgendaCard({
       setSectionState("agenda_items", "done");
       const eidarixIds = (result.eidarix_agenda_item_ids as unknown[]) ?? [];
       onFieldPatchedSibling(scopeUrl, { eidarix_agenda_item_ids: eidarixIds } as Partial<AlertRow>);
+      // Report to modal so every sibling's row gets the same IDs stamped on it
+      // (the executor's library-item create for each secondary reads
+      // `eidarix_agenda_item_ids` from its own row). Only the first card can
+      // reach this path — secondaries skip the agenda render entirely.
+      onAgendaItemsStamped(eidarixIds.map(String));
     } catch (err) {
       setSectionState("agenda_items", "error", err instanceof Error ? err.message : String(err));
     }
   }
 
   async function handlePublishLibItem(skipValidation = false) {
-    if (hasNewAgenda && sections.agenda_items.status !== "done") {
-      setSectionState("library_item", "error", "Create Agenda Items first — they must exist before the library item can link to them.");
+    // First card: guard on its own agenda_items state (owned here).
+    // Secondary cards: guard on the modal-level `agendaReadyAcrossGroup` flag,
+    // which flips once the first card successfully creates the shared agenda.
+    const agendaBlocking = isFirstCard
+      ? (hasNewAgenda && sections.agenda_items.status !== "done")
+      : (hasAgendaAcrossGroup && !agendaReadyAcrossGroup);
+    if (agendaBlocking) {
+      setSectionState("library_item", "error", isFirstCard
+        ? "Create Agenda Items first — they must exist before the library item can link to them."
+        : "Create Agenda Items in the top card first — the shared agenda must exist before this library item can link to it.");
       return;
     }
     setSectionState("library_item", "loading");
@@ -1970,8 +1999,14 @@ function LibraryItemAndAgendaCard({
 
   const inner = (
     <div className="space-y-3">
-      {/* ── Agenda items section ───────────────────────────────────────── */}
-      {(hasAnyAgenda || (hasAgenda && (deletedNewIndices.size + deletedExistingIndices.size > 0))) && (() => {
+      {/* ── Agenda items section — only on first card ─────────────────────
+           The pipeline puts identical page-level agenda_item_previews on
+           every sibling row in a consolidated group. Rendering them on each
+           card would duplicate the display AND, worse, let the user press
+           "Create" N times → N duplicates in Bubble. The first card owns
+           this section; secondary cards skip it and get the stamped IDs
+           propagated via `onAgendaItemsStamped`. */}
+      {isFirstCard && (hasAnyAgenda || (hasAgenda && (deletedNewIndices.size + deletedExistingIndices.size > 0))) && (() => {
         const isDone = sections.agenda_items.status === "done";
         const newCount      = activeNewAgendaItems.length;
         const existingCount = activeExistingAgendaItems.length;
@@ -2423,6 +2458,68 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
   // the aggregation layer. void it to silence the unused-var lint for now.
   void libIdsByUrl;
 
+  // ─── Group-level agenda tracking (Phase 2.1 — 2026-12-08) ────────────────
+  // Only the first library card renders the agenda section. When it succeeds,
+  // it reports the created IDs upward, and the modal patches every OTHER
+  // sibling's row with the same `eidarix_agenda_item_ids` so each secondary's
+  // library-item publish reads the shared IDs from its own row at executor time.
+  const [groupAgendaItemIds, setGroupAgendaItemIds] = useState<string[] | null>(null);
+
+  // Does any sibling have "New" agenda items pending creation? Drives the
+  // secondary cards' "wait for the top card" guard in handlePublishLibItem.
+  const hasAgendaAcrossGroup = useMemo(() => {
+    for (const r of libraryCards) {
+      const ba = r.bubble_action as Record<string, unknown> | undefined;
+      const items = (ba?.agenda_item_previews ?? []) as AgendaItemPreview[];
+      if (items.some(a => !a.status || a.status.toLowerCase() === "new")) return true;
+    }
+    return false;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [libraryCards.map(r => urlKey(r)).join("|")]);
+
+  const agendaReadyAcrossGroup = groupAgendaItemIds !== null;
+
+  // Stamp the same IDs onto every OTHER sibling's row so each library-item
+  // publish has them available via the executor's `patchRow` → wf/create-library-item.
+  // Fire-and-forget — failures surface in server logs; the card UI stays
+  // responsive. The first card already patched its own row via its
+  // `handleCreateAgendaItems` success path.
+  const onAgendaItemsStamped = React.useCallback((ids: string[]) => {
+    setGroupAgendaItemIds(ids);
+    if (libraryCards.length <= 1) return;
+    const primary = libraryCards[0];
+    const primaryUrl = String(primary.library_item_url ?? "");
+    for (const r of libraryCards) {
+      const url = String(r.library_item_url ?? "");
+      if (url === primaryUrl) continue;
+      void fetch("/api/alerts/patch-row", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          agent_call_id: agentCallId,
+          library_item_url: url,
+          fields: { eidarix_agenda_item_ids: ids },
+        }),
+      }).catch(() => {});
+    }
+    // Also mark the modal-level libSectionsByUrl for each secondary as "done"
+    // so any gating that reads from it releases — e.g. the event publish gate.
+    setLibSectionsByUrl(prev => {
+      const next: typeof prev = { ...prev };
+      for (const r of libraryCards) {
+        const url = String(r.library_item_url ?? "");
+        if (url === primaryUrl) continue;
+        const scopeKey = url || `__no_url__::${agentCallId}`;
+        next[scopeKey] = {
+          library_item: prev[scopeKey]?.library_item ?? { status: "idle" },
+          agenda_items: { status: "done" },
+        };
+      }
+      return next;
+    });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentCallId, libraryCards.map(r => urlKey(r)).join("|")]);
+
   // ─── Event section state + handler ────────────────────────────────────────
   const EVENT_ALWAYS_UPDATED = ["Chronicle Topics", "Linked Agenda Items", "Agenda"];
   const eventChangedLabels = useMemo(() => {
@@ -2699,6 +2796,10 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
               agentCallId={agentCallId}
               defaultExpanded={idx === 0}
               isOnlyCard={libraryCards.length === 1}
+              isFirstCard={idx === 0}
+              hasAgendaAcrossGroup={hasAgendaAcrossGroup}
+              agendaReadyAcrossGroup={agendaReadyAcrossGroup}
+              onAgendaItemsStamped={onAgendaItemsStamped}
               schemaLabels={schemaLabels}
               bubbleOptions={bubbleOptions}
               validation={validation}

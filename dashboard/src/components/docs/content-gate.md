@@ -1021,6 +1021,39 @@ S3 key, API payload shape, executor path, and UI frame. The nested
 component's render body is a verbatim port of the pre-refactor inline
 JSX, so single-doc rows should render pixel-identically.
 
+**Agenda dedup across siblings (Phase 2.1 — 2026-12-08):** the pipeline
+puts identical page-level `agenda_item_previews` on every sibling row in
+a consolidated group — the LLM extracts agenda items at page scope, not
+per-library-item. Rendering the agenda on every card would duplicate the
+display AND let the user press "Create" N times, producing N duplicate
+agenda records in Bubble. Resolution:
+
+- The agenda section renders **only on the first card** (`isFirstCard={idx === 0}`
+  from the modal). Secondary cards skip it entirely and show just their
+  library item.
+- Secondary cards' `handlePublishLibItem` guard switches from the
+  per-card `sections.agenda_items.status === "done"` check to a modal-level
+  `agendaReadyAcrossGroup` flag. If the user tries to publish a secondary
+  before the first card creates the agenda, the card surfaces "Create
+  Agenda Items in the top card first".
+- On successful agenda creation, the first card fires
+  `onAgendaItemsStamped(ids)`. The modal responds by
+  (a) setting `groupAgendaItemIds` → flips `agendaReadyAcrossGroup` to
+  true, and
+  (b) PATCHing every OTHER sibling's row with the same
+  `eidarix_agenda_item_ids` via `/api/alerts/patch-row` scoped by
+  `library_item_url` — so when each secondary's `wf/create-library-item/`
+  fires, the executor's `patchRow` reads the shared IDs from the sibling's
+  own row and links the library item to the shared agenda items. No
+  duplicates in Bubble; every library item in the group links to the
+  same canonical set.
+
+This handles the common (and currently only observed) case where sibling
+rows carry identical page-level agenda previews. If a future pipeline
+change starts emitting genuinely per-library-item agenda subsets, the
+modal will need to union per-sibling previews and dedup by title before
+rendering on the first card — track that under Phase 3.
+
 ### Sibling-row stamp scoping
 
 Sibling rows share `agent_call_id` but have distinct `library_item_url`
