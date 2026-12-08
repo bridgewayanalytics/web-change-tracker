@@ -586,6 +586,11 @@ function buildEventFields(
   alertType: string,
   changedLabels: Set<string>,
   agendaItems: AgendaItemPreview[],
+  // Multi-doc: when the consolidated group has N library items associated
+  // with this event, pass their titles here and the Agenda row renders as a
+  // numbered list. Falls back to the single `lp.title` when the array is
+  // empty (single-sibling case stays pixel-identical).
+  linkedLibraryTitles: string[] = [],
 ): FieldEntry[] {
   const title     = safeStr(ep.title);
   const start     = safeStr(ep.start_datetime);
@@ -645,10 +650,24 @@ function buildEventFields(
     changed: changedLabels.size > 0 ? changedLabels.has("Linked Agenda Items") : undefined,
   });
 
-  // Agenda — always shown when there's a library item being linked (Bubble field name)
+  // Agenda — always shown when there's a library item being linked (Bubble field name).
+  // Multi-doc (Phase 2.1): when the group carries multiple library items, render as a
+  // numbered list so the user sees every item that will be linked. Single-doc path
+  // keeps the plain "value" rendering it had pre-refactor.
   if (libAction) {
     const libTitle = safeStr(lp.title);
-    entries.push(mk("Agenda", "library_item_preliminary_title.title", notNA(libTitle) ? libTitle : "—", { source: "web_tracking", readOnly: true }));
+    if (linkedLibraryTitles.length > 1) {
+      entries.push({
+        label: "Agenda",
+        agentField: "library_item_preliminary_title.title",
+        source: "web_tracking",
+        list: linkedLibraryTitles,
+        readOnly: true,
+        changed: changedLabels.size > 0 ? changedLabels.has("Agenda") : undefined,
+      });
+    } else {
+      entries.push(mk("Agenda", "library_item_preliminary_title.title", notNA(libTitle) ? libTitle : "—", { source: "web_tracking", readOnly: true }));
+    }
   }
 
   return entries;
@@ -2575,14 +2594,35 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [libraryCards.map(r => urlKey(r)).join("|")]);
 
+  // Multi-doc: every library-item sibling that proposes an action contributes
+  // its title to the event's Agenda field list. Sync executor sends their
+  // stamped Bubble ids to the event's "Agenda" field (see bubble-sync-eidarix.ts
+  // event payload), so the display here mirrors the publish behavior.
+  const linkedLibraryTitles = useMemo((): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const r of libraryCards) {
+      const ba = r.bubble_action as Record<string, unknown> | undefined;
+      if (!ba?.library_item) continue;
+      const lpr = (ba.library_item_preview ?? {}) as Record<string, unknown>;
+      const t = safeStr(lpr.title);
+      if (!t || !notNA(t)) continue;
+      if (seen.has(t)) continue;
+      seen.add(t);
+      out.push(t);
+    }
+    return out;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [libraryCards.map(r => urlKey(r)).join("|")]);
+
   const eventFields = useMemo(() => {
     const ep = { ...effectiveEventPreview } as Record<string, unknown>;
     const r = row as Record<string, unknown>;
     if (!notNA(safeStr(ep.start_datetime))) ep.start_datetime = safeStr(r.event_start_date_time ?? r.event_start_date_time_et);
     if (!notNA(safeStr(ep.end_datetime)))   ep.end_datetime   = safeStr(r.event_end_date_time   ?? r.event_end_date_time_et);
-    return buildEventFields(ep, libPreview, libAction, alertType, eventChangedLabels, displayedAgendaItemsForEvent);
+    return buildEventFields(ep, libPreview, libAction, alertType, eventChangedLabels, displayedAgendaItemsForEvent, linkedLibraryTitles);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveEventPreview, libPreview, libAction, alertType, eventChangedLabels, displayedAgendaItemsForEvent]);
+  }, [effectiveEventPreview, libPreview, libAction, alertType, eventChangedLabels, displayedAgendaItemsForEvent, linkedLibraryTitles]);
 
   function setEventSectionState(status: SectionStatus, error?: string) {
     setEventSection({ status, error });

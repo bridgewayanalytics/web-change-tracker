@@ -1054,6 +1054,33 @@ change starts emitting genuinely per-library-item agenda subsets, the
 modal will need to union per-sibling previews and dedup by title before
 rendering on the first card — track that under Phase 3.
 
+**Event's Agenda field — multi-link to every sibling's library item
+(Phase 2.1 — 2026-12-08):** in Bubble's `calendaritem` schema, the
+`Agenda` field is a list of `libraryitem` links. Pre-multi-doc, the
+executor set `eventPayload["Agenda"] = [bubbleLibraryItemId]` using the
+single row's stamped id — on a multi-doc group that meant the event
+linked to *whichever* sibling the `rows.find(agent_call_id)` picked up
+first, dropping the rest. Resolution:
+
+- Executor (`bubble-sync-eidarix.ts`, `action === "event"` branch):
+  collects `bubble_library_item_id` across every row sharing the
+  `agent_call_id` into `bubbleLibraryItemIds`, then sets
+  `eventPayload["Agenda"] = bubbleLibraryItemIds` for both CREATE and
+  UPDATE paths. Single-sibling case collapses to a one-element array —
+  pre-multi-doc behavior preserved.
+- Modal display (`buildEventFields`): accepts a new
+  `linkedLibraryTitles: string[]` argument. When more than one title is
+  present the event's Agenda row renders as a numbered list; otherwise it
+  renders the single value like before. The modal derives this list from
+  `libraryCards` (deduped multi-doc siblings) so what the user sees in
+  the Content Gate matches what the executor will send to Bubble.
+
+Order of operations: publish every sibling's library item first → each
+stamps its own row's `bubble_library_item_id` → publish the event → the
+executor unions all stamped ids into the event's Agenda. `anyLibNotDone()`
+already gates the event publish button on every sibling being done, so
+the union is always complete at publish time.
+
 ### Sibling-row stamp scoping
 
 Sibling rows share `agent_call_id` but have distinct `library_item_url`

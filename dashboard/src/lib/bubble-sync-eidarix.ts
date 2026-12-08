@@ -1117,13 +1117,30 @@ export async function syncAlert(
   const runEvent  = action === "all" || action === "event";
 
   let bubbleLibraryItemId: string | null = null;
+  // Multi-doc: when a consolidated sibling group has N library items, the
+  // event must link to ALL of them. `bubbleLibraryItemIds` is the full union
+  // collected across every row sharing this agent_call_id. The
+  // scalar `bubbleLibraryItemId` is kept for display + backward-compat on
+  // non-event paths (library_item CREATE still stamps one id per sibling row).
+  let bubbleLibraryItemIds: string[] = [];
   let bubbleEventId: string | null = null;
   let agendaItemIds: string[] = [];
 
   // When action=event, carry forward IDs already on the row
   if (action === "event") {
-    const existingLibId = String(row.bubble_library_item_id ?? "").trim() || null;
-    if (existingLibId) bubbleLibraryItemId = existingLibId;
+    // Walk every sibling with the same agent_call_id and union their stamped
+    // bubble_library_item_id values. In the single-sibling case this collapses
+    // to the one row's own id (identical to pre-multi-doc behavior). In the
+    // multi-doc case, N stamped sibling rows yield N ids → the event's
+    // "Agenda" field in Bubble becomes a proper multi-link list.
+    const siblingRows = rows.filter(r => r.agent_call_id === agentCallId);
+    bubbleLibraryItemIds = Array.from(new Set(
+      siblingRows
+        .map(r => String(r.bubble_library_item_id ?? "").trim())
+        .filter(Boolean)
+    ));
+    bubbleLibraryItemId = bubbleLibraryItemIds[0] ?? null;
+
     const existingAgendaIds = (row.eidarix_agenda_item_ids as unknown[] | undefined) ?? [];
     if (existingAgendaIds.length) agendaItemIds = existingAgendaIds.map(String).filter(Boolean);
   }
@@ -1377,7 +1394,10 @@ export async function syncAlert(
         if (calTypeId) eventPayload["type"] = calTypeId;
         if (orgIds.length) eventPayload["Orgs "] = orgIds;
         if (agendaItemIds.length) eventPayload["attached agenda items"] = agendaItemIds;
-        if (bubbleLibraryItemId) eventPayload["Agenda"] = [bubbleLibraryItemId];
+        // Multi-doc: event Agenda = union of every sibling's stamped lib id.
+        // Falls back to the scalar when the group has only one lib id.
+        if (bubbleLibraryItemIds.length) eventPayload["Agenda"] = bubbleLibraryItemIds;
+        else if (bubbleLibraryItemId) eventPayload["Agenda"] = [bubbleLibraryItemId];
         if (locationUrl && locationUrl.toUpperCase() !== "N/A") eventPayload["location"] = locationUrl;
 
         console.info("[bubble-sync] CREATE calendaritem via Data API", JSON.stringify(eventPayload));
@@ -1403,7 +1423,9 @@ export async function syncAlert(
           "Eiderix Ref": agentCallId,
         };
         if (agendaItemIds.length) updatePayload["attached agenda items"] = agendaItemIds;
-        if (bubbleLibraryItemId) updatePayload["Agenda"] = [bubbleLibraryItemId];
+        // Multi-doc: event Agenda = union of every sibling's stamped lib id.
+        if (bubbleLibraryItemIds.length) updatePayload["Agenda"] = bubbleLibraryItemIds;
+        else if (bubbleLibraryItemId) updatePayload["Agenda"] = [bubbleLibraryItemId];
 
         // Snapshot BEFORE the PATCH so the overwritten field values are
         // recoverable from CloudWatch. PATCH replaces each listed field
