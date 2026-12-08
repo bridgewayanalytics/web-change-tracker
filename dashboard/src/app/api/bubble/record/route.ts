@@ -190,10 +190,15 @@ async function cleanLibraryRecord(
   return out;
 }
 
-// GET /api/bubble/record?agent_call_id=xxx&object_type=calendaritem|libraryitem
+// GET /api/bubble/record?agent_call_id=xxx&object_type=calendaritem|libraryitem&library_item_url=yyy
+// library_item_url is OPTIONAL and used for multi-doc Content Gate: when a
+// consolidated group has N library-item siblings sharing one agent_call_id,
+// pass the specific sibling's URL to disambiguate which row's bubble_action
+// should drive the lookup. Without it, the first matching row wins (back-compat).
 export async function GET(request: NextRequest) {
   const agent_call_id = request.nextUrl.searchParams.get("agent_call_id");
   const object_type = request.nextUrl.searchParams.get("object_type");
+  const library_item_url = request.nextUrl.searchParams.get("library_item_url");
 
   if (!agent_call_id || !object_type) {
     return NextResponse.json({ error: "agent_call_id and object_type required" }, { status: 400 });
@@ -201,7 +206,9 @@ export async function GET(request: NextRequest) {
 
   try {
     const rows = await loadRows();
-    const row = rows.find(r => r.agent_call_id === agent_call_id);
+    const row = library_item_url
+      ? rows.find(r => r.agent_call_id === agent_call_id && r.library_item_url === library_item_url)
+      : rows.find(r => r.agent_call_id === agent_call_id);
     if (!row) return NextResponse.json({ error: "Row not found" }, { status: 404 });
 
     const plan = row.bubble_action as Record<string, unknown> | null;

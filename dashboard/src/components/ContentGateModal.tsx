@@ -1299,62 +1299,64 @@ function Section({
   );
 }
 
-// ─── Main modal ───────────────────────────────────────────────────────────────
+// ─── Per-sibling library + agenda card ───────────────────────────────────────
+//
+// Owns all state / effects / handlers for ONE library-item sibling: the library-item
+// Section, the agenda-items sub-section above it, draft autosave, Bubble record
+// fetch, doc extraction fetch, KB vector-store state. React treats each instance
+// with a distinct `key` as fully independent — so each sibling's edits, deletions,
+// publish state are isolated from the others.
+//
+// Reports back to the modal via callbacks so the one shared Event card can gate
+// its publish on "every library card done" and link to all stamped library IDs.
+interface LibraryItemAndAgendaCardProps {
+  sibRow: AlertRow;                            // the sibling this card represents
+  sharedPrimary: AlertRow;                     // primary row — event_start_date_time / alertType fallback
+  agentCallId: string;
+  defaultExpanded: boolean;
+  isOnlyCard: boolean;                         // when true, render directly (no <details> wrapper)
+  schemaLabels: Record<string, string> | null;
+  bubbleOptions: BubbleOptionsMap;
+  validation: ValidationResult | null | "loading";
+  eventAction: BubbleAction;                   // modal-level — informs lib → event ordering copy
+  onFieldPatchedSibling: (url: string, fields: Partial<AlertRow>) => void;
+  onLibIdStamped: (url: string, libId: string) => void;
+  onTopicsStamped: (url: string, topics: string[]) => void;
+  onLibSectionChanged: (url: string, which: "library_item" | "agenda_items", state: SectionState) => void;
+  openValidationPopup: (p: ValidationPopup) => void;
+}
 
-export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, onFieldPatched }: ContentGateModalProps) {
-  const bubbleAction  = row.bubble_action as Record<string, unknown> | null | undefined;
-  const eventAction   = (bubbleAction?.event ?? null) as BubbleAction;
-  const libAction     = (bubbleAction?.library_item ?? null) as BubbleAction;
-  const eventPreview  = (bubbleAction?.event_preview ?? {}) as Record<string, unknown>;
-  const libPreview    = (bubbleAction?.library_item_preview ?? {}) as Record<string, unknown>;
-  const alertType     = String(bubbleAction?.notes ?? row.alert_type ?? "");
-
-  const agentCallId   = String(row.agent_call_id ?? "");
+function LibraryItemAndAgendaCard({
+  sibRow,
+  sharedPrimary,
+  agentCallId,
+  defaultExpanded,
+  isOnlyCard,
+  schemaLabels,
+  bubbleOptions,
+  validation,
+  eventAction,
+  onFieldPatchedSibling,
+  onLibIdStamped,
+  onTopicsStamped,
+  onLibSectionChanged,
+  openValidationPopup,
+}: LibraryItemAndAgendaCardProps) {
+  const bubbleAction = sibRow.bubble_action as Record<string, unknown> | null | undefined;
+  const libAction    = (bubbleAction?.library_item ?? null) as BubbleAction;
+  const eventPreview = (bubbleAction?.event_preview ?? {}) as Record<string, unknown>;
+  const libPreview   = (bubbleAction?.library_item_preview ?? {}) as Record<string, unknown>;
+  const alertType    = String(bubbleAction?.notes ?? sibRow.alert_type ?? sharedPrimary.alert_type ?? "");
   const storedAgendaItems = ((bubbleAction?.agenda_item_previews ?? []) as AgendaItemPreview[]);
-  // Multi-doc Content Gate: the deduped + ordered list of library-item sibling
-  // rows carried into the modal. Phase 2 will render each as its own full
-  // card (field table, agenda items, publish) stacked top-to-bottom with the
-  // most-recent one expanded by default. Passed from AlertsTable.getLibrarySiblings().
-  // Reference it to silence the unused-prop lint until Phase 2 wiring lands.
-  void librarySiblings;
 
-  // Live doc extraction rows for this alert's library item — fetched async on open.
-  // When bubble_action.agenda_item_previews is empty (page_change_agent returned N/A from HTML),
-  // doc extraction rows are used as the authoritative source of agenda items instead.
+  // URL key — used for draft persistence, callback scoping, patch-row targeting.
+  // When no url present, fall back to call_id so the component still works.
+  const siblingUrl = String(sibRow.library_item_url ?? "");
+  const scopeUrl   = siblingUrl || `__no_url__::${agentCallId}`;
+
   const [docExtractionRows, setDocExtractionRows] = useState<Array<Record<string, unknown>>>([]);
 
-  // Human-readable agent output field labels (from DynamoDB output_requested_values)
-  const [schemaLabels, setSchemaLabels] = useState<Record<string, string> | null>(null);
-  useEffect(() => {
-    fetch("/api/schema", { cache: "no-store" })
-      .then(r => r.json())
-      .then((d: { labels?: Record<string, string> | null }) => setSchemaLabels(d.labels ?? null))
-      .catch(() => {});
-  }, []);
-
-  // Live Bubble reference data for the searchable dropdowns
-  const [bubbleOptions, setBubbleOptions] = useState<BubbleOptionsMap>({
-    organization: undefined, chronicletopic: undefined,
-    libraryitemtype: undefined, calendaritemtype: undefined,
-  });
-  useEffect(() => {
-    const types: BubbleOptionsType[] = ["organization", "chronicletopic", "libraryitemtype", "calendaritemtype"];
-    for (const t of types) {
-      fetch(`/api/bubble/options?type=${t}`)
-        .then(r => r.json())
-        .then((d: { options?: BubbleOption[] }) => {
-          setBubbleOptions(prev => ({ ...prev, [t]: d.options ?? [] }));
-        })
-        .catch(() => setBubbleOptions(prev => ({ ...prev, [t]: [] })));
-    }
-  }, []);
-
-  // Synthesize AgendaItemPreview[] from doc extraction rows when stored previews are all empty/N/A.
-  // This covers the common case where the page_change_agent couldn't read agenda items from HTML
-  // but the document_agent extracted them from the PDF.
-  // Synthesize agenda items from doc extraction rows.
-  // Doc extraction (PDF-based) is always more accurate than page_change_agent HTML extraction,
-  // which often captures the document title or file name rather than actual agenda items.
+  // Synthesized agenda items from doc extraction (used when stored previews are empty)
   const synthesizedAgendaItems = useMemo((): AgendaItemPreview[] => {
     if (!docExtractionRows.length) return [];
     const sorted = [...docExtractionRows].sort(
@@ -1362,20 +1364,15 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
     );
     const result: AgendaItemPreview[] = [];
     for (const dr of sorted) {
-      // Doc extraction schema (as of 2026-10): rows with should_agenda_item_be_created="No"
-      // are explicit skips from the agent — don't synthesize them.
       if (String(dr.should_agenda_item_be_created ?? "").trim().toLowerCase() === "no") continue;
       const bridgewayItems = (
-        dr.agenda_item_bridgeway_title ??                          // new (post-schema-update)
-        dr.agenda_item_bridgeway_title_chronicle_topic ??          // older schema (backward compat)
-        dr.agenda_item_title_chronicle_topic                       // oldest schema (backward compat)
+        dr.agenda_item_bridgeway_title ??
+        dr.agenda_item_bridgeway_title_chronicle_topic ??
+        dr.agenda_item_title_chronicle_topic
       ) as Array<Record<string, unknown>> | undefined;
       const officialArr     = (dr.agenda_item_title_official    as Array<Record<string, unknown>> | undefined) ?? [];
       const standardizedArr = (dr.agenda_item_standardized_id  as Array<Record<string, unknown>> | undefined) ?? [];
       const officialIdArr   = (dr.agenda_item_official_id       as Array<Record<string, unknown>> | undefined) ?? [];
-      // Top-level `chronicle_topic` is schema-typed as a scalar but the agent sometimes
-      // emits `;`/`|`-joined values — split so each piece resolves against Bubble independently.
-      // Falls back to the per-item `chronicle_topics` array for backward compat.
       const topLevelTopics  = splitChronicleTopic(dr.chronicle_topic).filter(notNA);
       if (!Array.isArray(bridgewayItems)) continue;
       bridgewayItems.forEach((entry, i) => {
@@ -1390,8 +1387,6 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
         const offId    = String(officialIdArr[i]?.official_id ?? "").trim();
         result.push({
           title,
-          // Default "N/A" / missing / blank status to "New" so the item participates
-          // in the Create Agenda Items flow (and the Lib-create dependency guard fires).
           status: ((): string => {
             const raw = String(entry.status ?? "").trim();
             return (!raw || raw.toUpperCase() === "N/A") ? "New" : raw;
@@ -1406,40 +1401,20 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
     return result;
   }, [docExtractionRows]);
 
-  // Prefer stored previews when present — they already reflect the classifier's enriched plan
-  // AND any user deletions/edits persisted via `handleCreateAgendaItems` -> patch-row.
-  // Synthesize from doc extraction only when stored previews are empty (page_change_agent
-  // returned N/A from HTML and classifier produced no plan). Prevents user's trimmed list
-  // from being resurrected to the full PDF-derived set on modal re-open.
   const agendaItems     = storedAgendaItems.length > 0 ? storedAgendaItems : synthesizedAgendaItems;
   const isAgendaSynthesized = storedAgendaItems.length === 0 && synthesizedAgendaItems.length > 0;
-
-  // Use agendaItems.length directly — bubble_action.agenda_items may be false when the
-  // page_change_agent returned N/A for all agenda items, but doc extraction synthesized real ones.
   const hasAgenda      = agendaItems.length > 0;
   const newAgendaItems = agendaItems.filter(a => !a.status || a.status.toLowerCase() === "new");
   const existingAgendaItems = agendaItems.filter(a => a.status && a.status.toLowerCase() !== "new");
-  // These must be declared before the derived activeNewAgendaItems that use them
+
   const [deletedNewIndices, setDeletedNewIndices] = useState<Set<number>>(new Set());
   const [deletedExistingIndices, setDeletedExistingIndices] = useState<Set<number>>(new Set());
   const [libItemDeleted, setLibItemDeleted] = useState<boolean>(false);
-  const [eventDeleted, setEventDeleted] = useState<boolean>(false);
-  // Per-item edit state: index → { Bubble field label → value }
   const [agendaItemEdits, setAgendaItemEdits] = useState<Record<number, Record<string, string>>>({});
-  // Backwards compat: title shortcut (reads from the structured map)
-  const agendaItemTitleEdits: Record<number, string> = useMemo(() => {
-    const out: Record<number, string> = {};
-    for (const [idx, m] of Object.entries(agendaItemEdits)) {
-      if (m["Title"] !== undefined) out[Number(idx)] = m["Title"];
-    }
-    return out;
-  }, [agendaItemEdits]);
+
   function updateAgendaItemField(idx: number, label: string, value: string) {
     setAgendaItemEdits(prev => ({ ...prev, [idx]: { ...(prev[idx] ?? {}), [label]: value } }));
   }
-  // Apply per-field edits and deletions — these drive the UI and what gets patched to the API.
-  // Only New items are editable; existing items are link-only, so this is called with an empty
-  // edits map for them (keeps the pipeline uniform without allowing overrides).
   function applyAgendaEdits(item: AgendaItemPreview, i: number, edits: Record<string, string>): AgendaItemPreview {
     const out: AgendaItemPreview = { ...item };
     if (edits["BA title"]       !== undefined) out.title          = edits["BA title"];
@@ -1460,9 +1435,6 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
   const hasNewAgenda  = hasAgenda && activeNewAgendaItems.length > 0;
   const hasAnyAgenda  = hasAgenda && activeAgendaItems.length > 0;
 
-  // Enriched agenda items — chronicle_topics, official_title, reference_id overlaid
-  // from live doc extraction rows. Used for rendering only; sync/patch still uses activeAgendaItems.
-  // When items were synthesized from doc extraction, they're already enriched — skip double-enrichment.
   const enrichedNewAgendaItems = useMemo(
     () => isAgendaSynthesized ? newAgendaItems : enrichFromDocExtraction(newAgendaItems, docExtractionRows),
     [isAgendaSynthesized, newAgendaItems, docExtractionRows],
@@ -1481,32 +1453,14 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
     ...displayedActiveExistingAgenda,
   ];
 
-  const transcriptKey = String((row.transcript_s3_key ?? row.manual_transcript_s3_key) ?? "");
-  const hasTranscript = !!transcriptKey && row.alert_type === "New Meeting Transcript Available";
-  const libItemUrl    = String(row.library_item_url ?? "");
-  // Also trigger doc extraction fetch when library_item_preview has a URL (covers Meeting rows
-  // where the alert's library_item_url is N/A but a sibling PDF was extracted in the same call).
+  const transcriptKey = String((sibRow.transcript_s3_key ?? sibRow.manual_transcript_s3_key) ?? "");
+  const hasTranscript = !!transcriptKey && sibRow.alert_type === "New Meeting Transcript Available";
+  const libItemUrl    = siblingUrl;
   const lpUrl         = String((libPreview as Record<string, unknown>).url ?? "");
   const docFetchUrl   = [libItemUrl, lpUrl].find(u => u && u !== "N/A" && u.startsWith("http")) ?? "";
   const hasDocument   = !!docFetchUrl;
 
-  // Fields that the sync executor ALWAYS writes on UPDATE regardless of what the
-  // classifier flagged as changed. Must be forced into the changed-label set so the
-  // modal amber-highlights them and shows the preview-computed value (not Bubble's
-  // current record value, which would be misleading since the sync is about to
-  // overwrite it).
-  //   Event UPDATE   → PATCH Topics - dt, attached agenda items, Agenda (lib link)
-  //   Library UPDATE → PATCH Topics - dt only
-  const EVENT_ALWAYS_UPDATED = ["Chronicle Topics", "Linked Agenda Items", "Agenda"];
-  const LIB_ALWAYS_UPDATED   = ["Chronicle Topics"];
-
-  const eventChangedLabels = useMemo(() => {
-    if (eventAction !== "update") return new Set<string>();
-    const set = changedLabelsFromPreview((eventPreview.fields ?? {}) as Record<string, unknown>);
-    for (const label of EVENT_ALWAYS_UPDATED) set.add(label);
-    return set;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [eventAction, eventPreview]);
+  const LIB_ALWAYS_UPDATED = ["Chronicle Topics"];
   const libChangedLabels = useMemo(() => {
     if (libAction !== "update") return new Set<string>();
     const set = changedLabelsFromPreview((libPreview.fields ?? {}) as Record<string, unknown>);
@@ -1515,44 +1469,6 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [libAction, libPreview]);
 
-  // Pre-flight validation — loaded here (above effectiveEventPreview) so
-  // effectiveEventTitle is available when computing the event section fields.
-  const [validation, setValidation] = useState<ValidationResult | null | "loading">(null);
-
-  // Overlay the event preview's title with the canonical event title returned
-  // by the validator — the string the executor will actually write when the
-  // event is CREATE'd. Falls through to the classifier's title when
-  // validation hasn't arrived or didn't return one.
-  const effectiveEventPreview = useMemo(() => {
-    const raw = eventPreview;
-    const t = (validation && validation !== "loading") ? validation.effectiveEventTitle : null;
-    if (!t) return raw;
-    return { ...raw, title: t };
-  }, [eventPreview, validation]);
-
-  const eventFields = useMemo(() => {
-    // Supplement stale/empty preview datetimes from live row fields (try both with and without _et suffix)
-    const ep = { ...effectiveEventPreview } as Record<string, unknown>;
-    const r = row as Record<string, unknown>;
-    if (!notNA(safeStr(ep.start_datetime))) ep.start_datetime = safeStr(r.event_start_date_time ?? r.event_start_date_time_et);
-    if (!notNA(safeStr(ep.end_datetime)))   ep.end_datetime   = safeStr(r.event_end_date_time   ?? r.event_end_date_time_et);
-    return buildEventFields(ep, libPreview, libAction, alertType, eventChangedLabels, displayedAgendaItems);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveEventPreview, libPreview, libAction, alertType, eventChangedLabels, displayedAgendaItems]);
-  // Date for the library item is derived from its Bubble type per project convention.
-  // Meeting materials / RFC / Effective Date / Transcript → event start date.
-  // Publication (reports) → doc extraction's publication date.
-  const derivedDate = useMemo(
-    () => libAction ? deriveLibraryItemDate(libPreview, row as unknown as Record<string, unknown>, docExtractionRows[0]) : "",
-    [libAction, libPreview, row, docExtractionRows],
-  );
-
-  const [eventEdits, setEventEdits]               = useState<Record<string, string>>({});
-  const [libEdits, setLibEdits]                   = useState<Record<string, string>>({});
-
-  // When the server reports that the library item type routes through an
-  // alias / fuzzy match, show the canonical Bubble name in the Type field
-  // (what will actually land in Bubble) rather than the typo'd agent output.
   const libTypeWarning = useMemo(() => {
     if (validation === null || validation === "loading") return null;
     return validation.issues.find(i => i.field === "Library Item Type") ?? null;
@@ -1563,84 +1479,65 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
     return { ...libPreview, type: libTypeWarning.canonical };
   }, [libPreview, libTypeWarning]);
 
+  const derivedDate = useMemo(
+    () => libAction
+      ? deriveLibraryItemDate(libPreview, sharedPrimary as unknown as Record<string, unknown>, docExtractionRows[0])
+      : "",
+    [libAction, libPreview, sharedPrimary, docExtractionRows],
+  );
+
   const libFields = useMemo(
     () => buildLibFields(effectiveLibPreview, displayedAgendaItems, libChangedLabels, derivedDate, docExtractionRows),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [effectiveLibPreview, displayedAgendaItems, libChangedLabels, derivedDate, docExtractionRows],
   );
-  const hasBubbleSections = !!(eventAction || libAction || hasAgenda);
-  useEffect(() => {
-    if (!hasBubbleSections || !agentCallId) return;
-    setValidation("loading");
-    fetch(`/api/bubble/validate?agent_call_id=${encodeURIComponent(agentCallId)}`)
-      .then(r => r.json() as Promise<ValidationResult>)
-      .then(d => setValidation(d))
-      .catch(() => setValidation(null));
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentCallId]);
 
-  // Live Bubble record state for UPDATE sections
-  const [eventRecord, setEventRecord]               = useState<BubbleRecord | null>(null);
+  const [eventRecordForLookup, setEventRecordForLookup] = useState<unknown>(null);
+  void eventRecordForLookup;
+
   const [libRecord, setLibRecord]                   = useState<BubbleRecord | null>(null);
-  const [loadingEventRecord, setLoadingEventRecord] = useState(false);
   const [loadingLibRecord, setLoadingLibRecord]     = useState(false);
-
-  useEffect(() => {
-    if (eventAction !== "update" || !agentCallId) return;
-    setLoadingEventRecord(true);
-    fetch(`/api/bubble/record?agent_call_id=${encodeURIComponent(agentCallId)}&object_type=calendaritem`)
-      .then(r => r.json() as Promise<BubbleRecord>)
-      .then(d => setEventRecord(d))
-      .catch(e => setEventRecord({ found: false, error: String(e) }))
-      .finally(() => setLoadingEventRecord(false));
-  }, [agentCallId, eventAction]);
 
   useEffect(() => {
     if (libAction !== "update" || !agentCallId) return;
     setLoadingLibRecord(true);
-    fetch(`/api/bubble/record?agent_call_id=${encodeURIComponent(agentCallId)}&object_type=libraryitem`)
+    const u = new URLSearchParams({ agent_call_id: agentCallId, object_type: "libraryitem" });
+    if (siblingUrl) u.set("library_item_url", siblingUrl);
+    fetch(`/api/bubble/record?${u.toString()}`)
       .then(r => r.json() as Promise<BubbleRecord>)
       .then(d => setLibRecord(d))
       .catch(e => setLibRecord({ found: false, error: String(e) }))
       .finally(() => setLoadingLibRecord(false));
-  }, [agentCallId, libAction]);
+  }, [agentCallId, libAction, siblingUrl]);
 
-  const eventDone      = !!(row.bubble_event_id);
-  const libDone        = !!(row.bubble_library_item_id);
-  const agendaDone = !!(row.eidarix_agenda_item_ids as unknown[] | undefined)?.length;
+  const libDone        = !!(sibRow.bubble_library_item_id);
+  const agendaDone     = !!(sibRow.eidarix_agenda_item_ids as unknown[] | undefined)?.length;
+  const libFallbackToCreate   = libAction === "update" && !loadingLibRecord && libRecord != null && !libRecord.found;
+  const effectiveLibAction    = libFallbackToCreate ? "create" : libAction;
 
-  // UPDATE → CREATE fallback: when the classifier said "update" but no matching record
-  // exists in Bubble, downgrade the action to "create" so the modal lets the user
-  // publish instead of showing a dead-end "Record not found" screen.
-  const libFallbackToCreate   = libAction   === "update" && !loadingLibRecord   && libRecord   != null && !libRecord.found;
-  const eventFallbackToCreate = eventAction === "update" && !loadingEventRecord && eventRecord != null && !eventRecord.found;
-  const effectiveLibAction    = libFallbackToCreate   ? "create" : libAction;
-  const effectiveEventAction  = eventFallbackToCreate ? "create" : eventAction;
-
+  const [libEdits, setLibEdits] = useState<Record<string, string>>({});
   const [sections, setSections] = useState<Record<string, SectionState>>({
-    event:        { status: eventDone  ? "done" : "idle" },
     library_item: { status: libDone   ? "done" : "idle" },
     agenda_items: { status: agendaDone ? "done" : "idle" },
-    // transcript / document status is now tracked per-namespace via `kbIngestState`
-    // (see further down). The row-level `ingest_status: "approved"` flag seeds the
-    // primary newsreel-generation:ART entry in that map.
   });
+  // Report lib section + agenda section state changes upward so the Event card
+  // can gate its publish on "every sibling's library done".
+  useEffect(() => {
+    onLibSectionChanged(scopeUrl, "library_item", sections.library_item);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sections.library_item.status, sections.library_item.error, scopeUrl]);
+  useEffect(() => {
+    onLibSectionChanged(scopeUrl, "agenda_items", sections.agenda_items);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sections.agenda_items.status, sections.agenda_items.error, scopeUrl]);
 
+  // Fetch doc extraction rows for THIS sibling's url
   useEffect(() => {
     if (!hasDocument || !agentCallId) return;
     fetch(`/api/document-extractions?agent_call_id=${encodeURIComponent(agentCallId)}`)
       .then(r => r.json())
       .then((d: { rows?: Array<Record<string, unknown>> }) => {
         const allRows = d.rows ?? [];
-        // Filter doc-extraction rows to the one belonging to this alert's library item.
-        // When a single agent_call_id spans multiple PDFs we need the URL discriminator;
-        // when it covers just one PDF the discriminator is unnecessary.
-        //
-        // Matching strategy (fall through on each miss):
-        //   1. Exact string match on library_item_url
-        //   2. Normalized match (lowercase, strip trailing slash, strip URL fragment)
-        //   3. If all doc rows share the same URL anyway, use all rows (one-PDF case
-        //      where the stored URL differs cosmetically from the alert's URL)
         const normalize = (u: string): string =>
           u.toLowerCase().replace(/#.*$/, "").replace(/\/+$/, "").trim();
         let filtered: Array<Record<string, unknown>> = [];
@@ -1653,23 +1550,13 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
           if (!filtered.length) {
             const uniqueUrls = new Set(allRows.map(r => normalize(String(r.library_item_url ?? ""))));
             if (uniqueUrls.size === 1 && allRows.length > 0) {
-              console.info("[content-gate] doc extraction URL mismatch — falling back to all rows (single-PDF case)",
-                           { alert_url: docFetchUrl, doc_url: Array.from(uniqueUrls)[0] });
               filtered = allRows;
-            } else {
-              console.warn("[content-gate] no doc extraction rows match library_item_url",
-                           { alert_url: docFetchUrl, doc_urls: Array.from(uniqueUrls) });
             }
           }
         } else {
           filtered = allRows;
         }
         setDocExtractionRows(filtered);
-        // Seed per-namespace kb state from the doc-extraction row(s). approve-document
-        // stamps `namespace_ingests: {<ns>: {document_id, ingested_at, status}}` on
-        // every non-duplicate success, so the dropdown's ✓ Added markers survive
-        // close/reopen. Fall back to the legacy `ingest_status === "approved"` flag
-        // for rows written before namespace_ingests existed.
         const seeded: Record<string, SectionState> = {};
         for (const dr of filtered) {
           const ni = dr.namespace_ingests;
@@ -1690,40 +1577,26 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentCallId, hasDocument]);
 
-  const [validationPopup, setValidationPopup] = useState<ValidationPopup | null>(null);
-
-  // ─── Content Gate draft: load → autosave (debounced 3s) → delete on full publish
-  // Persists every editable piece (agenda deletions, agenda field edits, library-item
-  // edits, event edits) to s3://.../content_gate_drafts/<call_id>/<slug>.json so user
-  // work survives reload, logout, and navigation. Draft is wiped when every applicable
-  // section is "done".
-  const draftLibraryUrl = String(libPreview.url ?? "") || null;
+  // ── Content Gate draft: per-sibling load → autosave → unmount flush
+  const draftLibraryUrl = siblingUrl || null;
   const [draftLoaded, setDraftLoaded] = useState(false);
   useEffect(() => {
-    console.log("[content-gate-draft] mount — loading draft for", { agentCallId, draftLibraryUrl });
     if (!agentCallId) { setDraftLoaded(true); return; }
     const u = new URLSearchParams({ agent_call_id: agentCallId });
     if (draftLibraryUrl) u.set("library_item_url", draftLibraryUrl);
     fetch(`/api/content-gate/draft?${u.toString()}`, { cache: "no-store" })
-      .then(r => {
-        console.log("[content-gate-draft] GET /draft →", r.status);
-        return r.json();
-      })
+      .then(r => r.json())
       .then((d: { draft?: {
         lib_edits?: Record<string, string>;
-        event_edits?: Record<string, string>;
         agenda_item_edits?: Record<string, Record<string, string>>;
         deleted_new_indices?: number[];
         deleted_existing_indices?: number[];
         lib_item_deleted?: boolean;
-        event_deleted?: boolean;
       } | null }) => {
         const draft = d.draft;
         if (draft) {
           if (draft.lib_edits)   setLibEdits(draft.lib_edits);
-          if (draft.event_edits) setEventEdits(draft.event_edits);
           if (draft.agenda_item_edits) {
-            // Keys come back as strings from JSON; convert to numeric index.
             const edits: Record<number, Record<string, string>> = {};
             for (const [k, v] of Object.entries(draft.agenda_item_edits)) edits[Number(k)] = v;
             setAgendaItemEdits(edits);
@@ -1731,7 +1604,6 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
           if (draft.deleted_new_indices)      setDeletedNewIndices(new Set(draft.deleted_new_indices));
           if (draft.deleted_existing_indices) setDeletedExistingIndices(new Set(draft.deleted_existing_indices));
           if (typeof draft.lib_item_deleted === "boolean") setLibItemDeleted(draft.lib_item_deleted);
-          if (typeof draft.event_deleted === "boolean") setEventDeleted(draft.event_deleted);
         }
       })
       .catch(() => {})
@@ -1739,47 +1611,31 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentCallId, draftLibraryUrl]);
 
-  // Debounced autosave. Only fires once the initial draft load resolves so we
-  // don't persist the empty-state immediately on mount.
-  //
-  // Debounce = 1s (balances user rapid-typing coalescing with "don't lose work
-  // if the user closes the modal fast"). Even with 1s there's a window where a
-  // close-before-fire cancels the save — the unmount flush below covers that.
   const draftStateRef = useRef({
-    libEdits, eventEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices, libItemDeleted, eventDeleted,
+    libEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices, libItemDeleted,
   });
   useEffect(() => {
-    draftStateRef.current = { libEdits, eventEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices, libItemDeleted, eventDeleted };
+    draftStateRef.current = { libEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices, libItemDeleted };
   });
   useEffect(() => {
     if (!draftLoaded || !agentCallId) return;
     const hasAnyEdit =
       Object.keys(libEdits).length > 0 ||
-      Object.keys(eventEdits).length > 0 ||
       Object.keys(agendaItemEdits).length > 0 ||
       deletedNewIndices.size > 0 ||
       deletedExistingIndices.size > 0 ||
-      libItemDeleted || eventDeleted;
-    console.log("[content-gate-draft] edit observed — will save in 1s", {
-      libEdits, eventEdits, agendaItemEdits,
-      deletedNewCount: deletedNewIndices.size,
-      deletedExistingCount: deletedExistingIndices.size,
-      libItemDeleted, eventDeleted,
-      hasAnyEdit,
-    });
+      libItemDeleted;
     const body = {
       agent_call_id: agentCallId,
       library_item_url: draftLibraryUrl,
       draft: {
         lib_edits: libEdits,
-        event_edits: eventEdits,
         agenda_item_edits: Object.fromEntries(
           Object.entries(agendaItemEdits).map(([k, v]) => [String(k), v]),
         ),
         deleted_new_indices: Array.from(deletedNewIndices),
         deleted_existing_indices: Array.from(deletedExistingIndices),
         lib_item_deleted: libItemDeleted,
-        event_deleted: eventDeleted,
       },
     };
     const timer = setTimeout(() => {
@@ -1792,50 +1648,40 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
         }).catch(() => {});
         return;
       }
-      console.log("[content-gate-draft] POST /draft (debounced)", { agentCallId, draftLibraryUrl });
       fetch("/api/content-gate/draft", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
         keepalive: true,
-      })
-        .then(r => console.log("[content-gate-draft] POST /draft →", r.status))
-        .catch(e => console.error("[content-gate-draft] POST /draft failed", e));
+      }).catch(() => {});
     }, 1000);
     return () => clearTimeout(timer);
-  }, [draftLoaded, agentCallId, draftLibraryUrl, libEdits, eventEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices, libItemDeleted, eventDeleted]);
+  }, [draftLoaded, agentCallId, draftLibraryUrl, libEdits, agendaItemEdits, deletedNewIndices, deletedExistingIndices, libItemDeleted]);
 
-  // Unmount flush. If the user closes the modal before the 1s debounce fires,
-  // push whatever state is currently in the ref synchronously so nothing is
-  // lost. `keepalive: true` lets the browser complete the request after unload.
   useEffect(() => {
     return () => {
       if (!agentCallId) return;
       const s = draftStateRef.current;
       const hasAnyEdit =
         Object.keys(s.libEdits).length > 0 ||
-        Object.keys(s.eventEdits).length > 0 ||
         Object.keys(s.agendaItemEdits).length > 0 ||
         s.deletedNewIndices.size > 0 ||
         s.deletedExistingIndices.size > 0 ||
-        s.libItemDeleted || s.eventDeleted;
+        s.libItemDeleted;
       if (!hasAnyEdit) return;
       const body = {
         agent_call_id: agentCallId,
         library_item_url: draftLibraryUrl,
         draft: {
           lib_edits: s.libEdits,
-          event_edits: s.eventEdits,
           agenda_item_edits: Object.fromEntries(
             Object.entries(s.agendaItemEdits).map(([k, v]) => [String(k), v]),
           ),
           deleted_new_indices: Array.from(s.deletedNewIndices),
           deleted_existing_indices: Array.from(s.deletedExistingIndices),
           lib_item_deleted: s.libItemDeleted,
-          event_deleted: s.eventDeleted,
         },
       };
-      console.log("[content-gate-draft] unmount flush → POST /draft");
       fetch("/api/content-gate/draft", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1846,56 +1692,36 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentCallId, draftLibraryUrl]);
 
-  async function maybeDeleteDraftOnFullCompletion(nextSections: Record<string, SectionState>) {
-    // Call after any section flips to "done". If every applicable section is
-    // now done, nuke the draft so the row loses its Editing badge.
-    const applicable: string[] = [];
-    if (hasAgenda)   applicable.push("agenda_items");
-    if (libAction)   applicable.push("library_item");
-    if (eventAction) applicable.push("event");
-    if (applicable.length === 0) return;
-    const allDone = applicable.every(k => nextSections[k]?.status === "done");
-    if (!allDone) return;
-    await fetch("/api/content-gate/draft", {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agent_call_id: agentCallId, library_item_url: draftLibraryUrl }),
-    }).catch(() => {});
-  }
-
   function setSectionState(id: string, status: SectionStatus, error?: string) {
-    setSections(prev => {
-      const next = { ...prev, [id]: { status, error } };
-      if (status === "done") {
-        // fire-and-forget; no state dependencies downstream
-        void maybeDeleteDraftOnFullCompletion(next);
-      }
-      return next;
-    });
-  }
-
-  function dismissValidation() {
-    if (!validationPopup) return;
-    setSectionState(validationPopup.section, "idle");
-    setValidationPopup(null);
+    setSections(prev => ({ ...prev, [id]: { status, error } }));
   }
 
   async function patchBubbleAction(previewKey: string, updatedPreview: Record<string, unknown>) {
     const updated = { ...(bubbleAction ?? {}), [previewKey]: updatedPreview };
+    const patchBody: Record<string, unknown> = {
+      agent_call_id: agentCallId,
+      fields: { bubble_action: updated },
+    };
+    if (siblingUrl) patchBody.library_item_url = siblingUrl;
     await fetch("/api/alerts/patch-row", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agent_call_id: agentCallId, fields: { bubble_action: updated } }),
+      body: JSON.stringify(patchBody),
     });
-    onFieldPatched({ bubble_action: updated });
+    onFieldPatchedSibling(scopeUrl, { bubble_action: updated });
   }
 
-  // Call /api/bubble/sync synchronously — Lambda invocation blocks until done, no polling needed.
   async function callSync(action: string, skipValidation: boolean): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = {
+      agent_call_id: agentCallId,
+      action,
+      ...(skipValidation && { skip_validation: true }),
+    };
+    if (siblingUrl) body.library_item_url = siblingUrl;
     const resp = await fetch("/api/bubble/sync", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agent_call_id: agentCallId, action, ...(skipValidation && { skip_validation: true }) }),
+      body: JSON.stringify(body),
     });
     const data = await resp.json() as Record<string, unknown>;
     if (!resp.ok) throw Object.assign(new Error(String(data.error ?? "Sync failed")), { isValidation: resp.status === 400 && !data.ok, data });
@@ -1903,68 +1729,9 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
     return data;
   }
 
-  async function handlePublishEvent(skipValidation = false) {
-    if (libAction && sections.library_item.status !== "done") {
-      setSectionState("event", "error",
-        effectiveLibAction === "create"
-          ? "Create Library Item first — the event must link to it."
-          : "Update Library Item first — the event must link to it."
-      );
-      return;
-    }
-    setSectionState("event", "loading");
-    try {
-      // UPDATE → CREATE fallback for event: patch bubble_action.event to "create".
-      if (eventFallbackToCreate) {
-        const updatedAction = { ...(bubbleAction ?? {}), event: "create" as const };
-        await fetch("/api/alerts/patch-row", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ agent_call_id: agentCallId, fields: { bubble_action: updatedAction } }),
-        });
-        onFieldPatched({ bubble_action: updatedAction } as Partial<AlertRow>);
-      }
-      // Inject the modal-computed chronicle topics if the user never touched the combobox,
-      // so the event sync picks them up from event_preview.field_ids regardless of whether
-      // agenda_item_previews was patched. Matches the handlePublishLibItem safety net.
-      const effectiveEventEdits = { ...eventEdits };
-      if (effectiveEventEdits["Chronicle Topics"] === undefined) {
-        const computedTopics = allLibraryItemTopics(eventPreview, displayedAgendaItems);
-        if (computedTopics.length > 0) {
-          effectiveEventEdits["Chronicle Topics"] = multiToEditValue(computedTopics);
-        }
-      }
-      if (Object.keys(effectiveEventEdits).length > 0) {
-        const updated = applyEditsToPreview(eventPreview, effectiveEventEdits, EVENT_EDIT_MAP);
-        await patchBubbleAction("event_preview", updated);
-      }
-      let result: Record<string, unknown>;
-      try {
-        result = await callSync("event", skipValidation);
-      } catch (err) {
-        const e = err as Error & { isValidation?: boolean; data?: Record<string, unknown> };
-        if (e.isValidation) {
-          setSectionState("event", "idle");
-          setValidationPopup({ section: "event", message: e.message, onConfirm: () => { setValidationPopup(null); void handlePublishEvent(true); } });
-          return;
-        }
-        throw err;
-      }
-      if (!result.bubble_event_id) {
-        throw new Error(String(result.error ?? "Event was not created/updated — no ID returned from Eidarix"));
-      }
-      setSectionState("event", "done");
-      onFieldPatched({ bubble_sync_status: "syncing", bubble_event_id: result.bubble_event_id as string });
-    } catch (err) {
-      setSectionState("event", "error", err instanceof Error ? err.message : String(err));
-    }
-  }
-
   async function handleCreateAgendaItems(skipValidation = false) {
     setSectionState("agenda_items", "loading");
     try {
-      // Patch stored bubble_action with the active item list.
-      // Always patch when items were synthesized from doc extraction (previews were empty on the row).
       const needsPatch = isAgendaSynthesized
         || deletedNewIndices.size > 0
         || deletedExistingIndices.size > 0
@@ -1974,16 +1741,19 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
         const updated = {
           ...(bubbleAction ?? {}),
           agenda_item_previews: patchedPreviews as unknown[],
-          // agenda_items may be false when page_change_agent returned N/A — set true so the
-          // sync executor (which checks plan.agenda_items) processes the synthesized previews.
           ...(isAgendaSynthesized ? { agenda_items: true } : {}),
         };
+        const patchBody: Record<string, unknown> = {
+          agent_call_id: agentCallId,
+          fields: { bubble_action: updated },
+        };
+        if (siblingUrl) patchBody.library_item_url = siblingUrl;
         await fetch("/api/alerts/patch-row", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ agent_call_id: agentCallId, fields: { bubble_action: updated } }),
+          body: JSON.stringify(patchBody),
         });
-        onFieldPatched({ bubble_action: updated } as Partial<AlertRow>);
+        onFieldPatchedSibling(scopeUrl, { bubble_action: updated } as Partial<AlertRow>);
       }
       let result: Record<string, unknown>;
       try {
@@ -1992,14 +1762,14 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
         const e = err as Error & { isValidation?: boolean };
         if (e.isValidation) {
           setSectionState("agenda_items", "idle");
-          setValidationPopup({ section: "agenda_items", message: e.message, onConfirm: () => { setValidationPopup(null); void handleCreateAgendaItems(true); } });
+          openValidationPopup({ section: `agenda_items:${scopeUrl}`, message: e.message, onConfirm: () => { void handleCreateAgendaItems(true); } });
           return;
         }
         throw err;
       }
       setSectionState("agenda_items", "done");
       const eidarixIds = (result.eidarix_agenda_item_ids as unknown[]) ?? [];
-      onFieldPatched({ eidarix_agenda_item_ids: eidarixIds } as Partial<AlertRow>);
+      onFieldPatchedSibling(scopeUrl, { eidarix_agenda_item_ids: eidarixIds } as Partial<AlertRow>);
     } catch (err) {
       setSectionState("agenda_items", "error", err instanceof Error ? err.message : String(err));
     }
@@ -2012,33 +1782,29 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
     }
     setSectionState("library_item", "loading");
     try {
-      // Inject the type-derived Date (meeting date / comment date / publication date) if the
-      // user didn't type anything in the Date field. This ensures the correct date reaches
-      // Bubble even when the agent-provided date was wrong for the given type.
       const effectiveEdits = { ...libEdits };
       if (effectiveEdits["Date"] === undefined && derivedDate) {
         effectiveEdits["Date"] = derivedDate;
       }
-      // Inject the modal-computed chronicle topics (union of lib preview topics +
-      // agenda-item topics from doc-extraction synthesis) if the user never touched
-      // the combobox. Guarantees the lib item gets the topics the UI showed, even
-      // when bubble_action.agenda_item_previews is still empty on the stored row.
       if (effectiveEdits["Chronicle Topics"] === undefined) {
         const computedTopics = allLibraryItemTopics(libPreview, displayedAgendaItems);
         if (computedTopics.length > 0) {
           effectiveEdits["Chronicle Topics"] = multiToEditValue(computedTopics);
         }
       }
-      // UPDATE → CREATE fallback: patch bubble_action.library_item so the sync executor
-      // runs the create path instead of searching for a non-existent record.
       if (libFallbackToCreate) {
         const updatedAction = { ...(bubbleAction ?? {}), library_item: "create" as const };
+        const patchBody: Record<string, unknown> = {
+          agent_call_id: agentCallId,
+          fields: { bubble_action: updatedAction },
+        };
+        if (siblingUrl) patchBody.library_item_url = siblingUrl;
         await fetch("/api/alerts/patch-row", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ agent_call_id: agentCallId, fields: { bubble_action: updatedAction } }),
+          body: JSON.stringify(patchBody),
         });
-        onFieldPatched({ bubble_action: updatedAction } as Partial<AlertRow>);
+        onFieldPatchedSibling(scopeUrl, { bubble_action: updatedAction } as Partial<AlertRow>);
       }
       if (Object.keys(effectiveEdits).length > 0) {
         const updated = applyEditsToPreview(libPreview, effectiveEdits, LIB_EDIT_MAP);
@@ -2051,7 +1817,7 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
         const e = err as Error & { isValidation?: boolean };
         if (e.isValidation) {
           setSectionState("library_item", "idle");
-          setValidationPopup({ section: "library_item", message: e.message, onConfirm: () => { setValidationPopup(null); void handlePublishLibItem(true); } });
+          openValidationPopup({ section: `library_item:${scopeUrl}`, message: e.message, onConfirm: () => { void handlePublishLibItem(true); } });
           return;
         }
         throw err;
@@ -2060,42 +1826,43 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
         throw new Error(String(result.error ?? "Library item was not created/updated — no ID returned from Eidarix"));
       }
       setSectionState("library_item", "done");
-      onFieldPatched({ bubble_sync_status: "syncing", bubble_library_item_id: result.bubble_library_item_id as string });
+      onFieldPatchedSibling(scopeUrl, { bubble_sync_status: "syncing", bubble_library_item_id: result.bubble_library_item_id as string });
+      onLibIdStamped(scopeUrl, String(result.bubble_library_item_id));
+      // Report the effective topic list this card contributes to the event.
+      const topicsForEvent = allLibraryItemTopics(libPreview, displayedAgendaItems);
+      onTopicsStamped(scopeUrl, topicsForEvent);
     } catch (err) {
       setSectionState("library_item", "error", err instanceof Error ? err.message : String(err));
     }
   }
 
-  // KB ingest state keyed by namespace — one ingest can go to multiple destinations
-  // independently (e.g., same document into "newsreel-generation:ART" and
-  // "naic-proceedings"), each with its own done/working/failed indicator. Seed on
-  // mount from (1) the row's `ingest_status` flag (legacy primary-newsreel marker)
-  // and (2) the row's `namespace_ingests` dict (per-destination history stamped by
-  // approve-document/approve-transcript on every non-duplicate success). That's
-  // what lets "✓ Added" persist on, say, "NAIC Guidelines" across modal close /
-  // reopen — before this landed, only the Newsreel marker survived.
+  // Seed topics upward whenever displayed data changes, so the event publish
+  // sees the full union even before each card is published.
+  useEffect(() => {
+    if (!libAction) return;
+    const topics = allLibraryItemTopics(libPreview, displayedAgendaItems);
+    onTopicsStamped(scopeUrl, topics);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [libAction, libPreview, displayedAgendaItems.length, scopeUrl]);
+
+  // ── KB ingest state (per-sibling)
   const seedKbState = React.useCallback((): Record<string, SectionState> => {
     const seeded: Record<string, SectionState> = {};
-    const ni = (row as Record<string, unknown>).namespace_ingests;
+    const ni = (sibRow as Record<string, unknown>).namespace_ingests;
     if (ni && typeof ni === "object" && !Array.isArray(ni)) {
       for (const ns of Object.keys(ni as Record<string, unknown>)) {
         seeded[ns] = { status: "done" };
       }
     }
-    if (row.ingest_status === "approved" && !seeded["newsreel-generation:ART"]) {
+    if (sibRow.ingest_status === "approved" && !seeded["newsreel-generation:ART"]) {
       seeded["newsreel-generation:ART"] = { status: "done" };
     }
     return seeded;
-  }, [row]);
+  }, [sibRow]);
   const [kbIngestState, setKbIngestState] = useState<Record<string, SectionState>>(seedKbState);
   function setKbState(namespace: string, next: Partial<SectionState> & { status: SectionStatus }) {
     setKbIngestState(prev => ({ ...prev, [namespace]: next }));
   }
-
-  // Shared handler: read the ingest response's status (processing/ready/duplicate)
-  // and push the right SectionState shape. `duplicate` means the content already
-  // lives in another namespace and the backend left it there — surface the other
-  // namespace in the UI instead of claiming success.
   function applyIngestResult(namespace: string, data: Record<string, unknown>) {
     const status = String(data.status ?? "");
     if (status === "duplicate") {
@@ -2107,34 +1874,9 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
       });
       return { isNewIndex: false };
     }
-    // "ready" (same ns dedup) and "processing" (new upload) both count as success
-    // for the target namespace — the content is in that namespace at the end.
     setKbState(namespace, { status: "done" });
     return { isNewIndex: true };
   }
-
-  async function handlePublishTranscript(namespace: string = "newsreel-generation:ART") {
-    setKbState(namespace, { status: "loading" });
-    try {
-      const resp = await fetch("/api/ingest/approve-transcript", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agent_call_id: agentCallId, namespace }),
-      });
-      const data = await resp.json() as Record<string, unknown>;
-      if (!resp.ok) throw new Error(String(data.error ?? "Ingest failed"));
-      const { isNewIndex } = applyIngestResult(namespace, data);
-      // Row-level `ingest_status: "approved"` tracks only the primary Newsreel
-      // destination AND only when the content actually lands there (not when
-      // the backend returns duplicate from another namespace).
-      if (namespace === "newsreel-generation:ART" && isNewIndex) {
-        onFieldPatched({ ingest_status: "approved" });
-      }
-    } catch (err) {
-      setKbState(namespace, { status: "error", error: err instanceof Error ? err.message : String(err) });
-    }
-  }
-
   async function handlePublishDocument(namespace: string = "newsreel-generation:ART") {
     setKbState(namespace, { status: "loading" });
     try {
@@ -2152,22 +1894,12 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
   }
 
   const libItemTitle = (() => {
-    const raw = row.library_item_preliminary_title;
+    const raw = sibRow.library_item_preliminary_title;
     if (!raw) return "";
     if (typeof raw === "object" && raw !== null) return String((raw as Record<string, unknown>).title ?? "");
     return String(raw);
   })();
 
-  // All allowed KB destinations per docs/integration/newsreel-ingest-api.md.
-  // When a row has both a transcript AND a document URL, the transcript is the
-  // authoritative payload (it's the richer text). Each destination has independent
-  // per-namespace state so a user can send the same content to several KBs.
-  // Live pgvector namespace values — confirmed by backend 2026-11-30.
-  // These are the actual collection names the ingest endpoint accepts and the
-  // art-newsreel-generation chat queries. The earlier `naic-guidelines`
-  // / `art-chronicles` naming was a stale spec doc; the real collections keep
-  // the Bubble `ba:*` prefix because they're the Bubble-synced reference
-  // collections shared across our chats (incl. web-tracking-agent).
   const VECTOR_STORE_DESTINATIONS: Array<{ value: string; label: string; disabledReason?: string }> = [
     { value: "newsreel-generation:ART",   label: "Newsreel Generation" },
     { value: "naic-proceedings",          label: "NAIC Proceedings" },
@@ -2179,8 +1911,8 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
   ];
 
   const libraryVectorStoreOptions = useMemo((): VectorStoreOption[] => {
-    if (!hasTranscript && !hasDocument) return [];
-    const dispatch = hasTranscript ? handlePublishTranscript : handlePublishDocument;
+    if (!hasDocument && !hasTranscript) return [];
+    const dispatch = handlePublishDocument;
     return VECTOR_STORE_DESTINATIONS.map(dest => ({
       value: dest.value,
       label: dest.label,
@@ -2189,7 +1921,7 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
       disabledReason: dest.disabledReason,
     }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasTranscript, hasDocument, kbIngestState]);
+  }, [hasDocument, hasTranscript, kbIngestState]);
 
   const documentFields: FieldEntry[] = [
     { label: "Destination", agentField: "—", source: "derived", value: "Newsreel Knowledge Base", readOnly: true },
@@ -2206,12 +1938,722 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
   }
   if (libItemUrl) documentFields.push({ label: "URL", agentField: "library_item_url", source: "web_tracking", value: libItemUrl, readOnly: true });
 
+  // eventAction is only used downstream in the parent's event section — referenced here
+  // to silence unused-prop lint warnings and to document intent.
+  void eventAction;
+  void eventPreview;
+  void alertType;
+
+  // ─── Render helpers ────────────────────────────────────────────────────────
+  const hasAnythingToRender = !!(libAction || hasAgenda || hasDocument);
+  if (!hasAnythingToRender) return null;
+
+  const topicList = bubbleOptions.chronicletopic;
+  const topicsLoaded = Array.isArray(topicList);
+  const canonicalByKey = new Map(
+    (topicList ?? []).map(o => [normalizeTopicKey(o.name), o.name])
+  );
+  const canonicalizeTopics = (topics: string[] | undefined): string[] => {
+    if (!topicsLoaded) return topics ?? [];
+    if (!topics) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const t of topics) {
+      const canonical = lookupTopicWithArticle(canonicalByKey, t);
+      if (canonical === undefined) continue;
+      if (seen.has(canonical)) continue;
+      seen.add(canonical);
+      out.push(canonical);
+    }
+    return out;
+  };
+
+  const inner = (
+    <div className="space-y-3">
+      {/* ── Agenda items section ───────────────────────────────────────── */}
+      {(hasAnyAgenda || (hasAgenda && (deletedNewIndices.size + deletedExistingIndices.size > 0))) && (() => {
+        const isDone = sections.agenda_items.status === "done";
+        const newCount      = activeNewAgendaItems.length;
+        const existingCount = activeExistingAgendaItems.length;
+        const totalCount    = newCount + existingCount;
+        const headerLabel = `${totalCount} Agenda Item${totalCount !== 1 ? "s" : ""}`;
+        const buttonLabel =
+          sections.agenda_items.status === "loading" ? "Working…" :
+          newCount > 0 && existingCount > 0 ? `Create ${newCount}, link ${existingCount}` :
+          newCount > 0                       ? `Create ${newCount} Agenda Item${newCount !== 1 ? "s" : ""}` :
+                                               `Link ${existingCount} existing`;
+        return (
+          <div className="rounded-lg border border-green-200">
+            <div className="flex items-center justify-between px-4 py-2.5 bg-green-50 rounded-t-lg">
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-600">Bubble</span>
+                <span className="text-[11px] text-gray-400">›</span>
+                <span className="text-[12px] font-semibold text-gray-700">{headerLabel}</span>
+              </div>
+              {sections.agenda_items.status === "done" ? (
+                <span className="text-[11px] text-green-600 font-semibold">✓ Done</span>
+              ) : sections.agenda_items.status === "error" ? (
+                <span className="text-[11px] text-red-500 font-medium">✕ Failed</span>
+              ) : null}
+            </div>
+            <div className="px-4 py-3 space-y-3">
+              {!isDone && (deletedNewIndices.size + deletedExistingIndices.size > 0) && (() => {
+                const deletedNew = Array.from(deletedNewIndices)
+                  .map(i => ({ kind: "new" as const, i, item: newAgendaItems[i] }))
+                  .filter(e => e.item);
+                const deletedExisting = Array.from(deletedExistingIndices)
+                  .map(i => ({ kind: "existing" as const, i, item: existingAgendaItems[i] }))
+                  .filter(e => e.item);
+                const deleted = [...deletedNew, ...deletedExisting];
+                const n = deleted.length;
+                const restoreNew = (i: number) =>
+                  setDeletedNewIndices(prev => { const s = new Set(Array.from(prev)); s.delete(i); return s; });
+                const restoreExisting = (i: number) =>
+                  setDeletedExistingIndices(prev => { const s = new Set(Array.from(prev)); s.delete(i); return s; });
+                return (
+                  <details className="rounded-md border border-amber-200 bg-amber-50">
+                    <summary className="cursor-pointer select-none px-3 py-2 text-[12px] font-medium text-amber-900 hover:bg-amber-100 rounded-md flex items-center gap-1.5">
+                      <svg className="w-3.5 h-3.5 flex-shrink-0 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M9 14l-4-4 4-4M5 10h11a4 4 0 014 4v2" />
+                      </svg>
+                      Deleted {n === 1 ? "1 agenda item" : `${n} agenda items`}
+                      <span className="text-amber-700 font-normal text-[11px]">(click to expand and restore)</span>
+                    </summary>
+                    <ul className="px-3 pb-2 space-y-1 border-t border-amber-200">
+                      {deleted.map(entry => {
+                        const title = stripStatusPrefix(entry.item.title) || "(untitled)";
+                        const badge = entry.kind === "new"
+                          ? <span className="text-[9px] font-medium bg-green-100 text-green-700 rounded px-1.5 py-0.5 uppercase tracking-wider">New</span>
+                          : <span className="text-[9px] font-medium bg-blue-100 text-blue-700 rounded px-1.5 py-0.5 uppercase tracking-wider">{(entry.item.status || "Existing").toLowerCase() === "updated" ? "Updated" : "Existing"}</span>;
+                        return (
+                          <li key={`del-${entry.kind}-${entry.i}`} className="flex items-center gap-2 text-[11px] text-gray-700 py-1">
+                            <span className="flex-1 truncate flex items-center gap-1.5" title={title}>
+                              {badge}
+                              <span>{title}</span>
+                            </span>
+                            <button
+                              onClick={() => entry.kind === "new" ? restoreNew(entry.i) : restoreExisting(entry.i)}
+                              className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 whitespace-nowrap px-2 py-0.5 rounded hover:bg-indigo-50"
+                              title="Restore this agenda item"
+                            >
+                              ↩ Restore
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </details>
+                );
+              })()}
+              {/* NEW items */}
+              {newAgendaItems.map((item, i) => {
+                if (deletedNewIndices.has(i)) return null;
+                const positionIdx = (() => {
+                  const newBefore = newAgendaItems.slice(0, i + 1).filter((_, j) => !deletedNewIndices.has(j)).length;
+                  return newBefore;
+                })();
+                const itemEdits = agendaItemEdits[i] ?? {};
+                const enriched = enrichedNewAgendaItems[i] ?? item;
+                const baTitle    = stripStatusPrefix(item.title);
+                const naicTitle  = enriched.official_title ? stripStatusPrefix(enriched.official_title) : "";
+                const baRef      = enriched.reference_id ? stripStatusPrefix(enriched.reference_id) : "";
+                const officialId = enriched.official_id ?? "";
+                const editedTopics = multiFromEditValue(itemEdits["Chronicle Topics"]);
+                const topics = canonicalizeTopics(editedTopics ?? (enriched.chronicle_topics ?? []));
+                const itemFields: FieldEntry[] = [
+                  { label: "BA title",   agentField: "agenda_item_bridgeway_title[].agenda_item_title", source: "doc_extraction", value: baTitle,    readOnly: isDone },
+                  { label: "NAIC Title", agentField: "agenda_item_title_official[].official_title",     source: "doc_extraction", value: naicTitle,  readOnly: isDone },
+                  { label: "BA Ref #",   agentField: "agenda_item_standardized_id[].standardized_id",   source: "doc_extraction", value: baRef,      readOnly: isDone },
+                  { label: "Ref #",      agentField: "agenda_item_official_id[].official_id",           source: "doc_extraction", value: officialId, readOnly: isDone },
+                  {
+                    label: "Topics - dt",
+                    agentField: "chronicle_topic",
+                    source: "doc_extraction",
+                    topics,
+                    ...(isDone ? { readOnly: true as const } : { combobox: { type: "chronicletopic" as const, mode: "multi" as const } }),
+                  },
+                ];
+                return (
+                  <div key={`new-${i}`} className="rounded-md border border-gray-200">
+                    <div className="flex items-center justify-between px-3 py-1.5 bg-gray-50 border-b border-gray-200 rounded-t-md">
+                      <span className="text-[11px] font-semibold text-gray-600">
+                        Agenda Item {positionIdx}
+                        <span className="ml-1.5 text-[9px] font-medium bg-green-100 text-green-700 rounded px-1.5 py-0.5 uppercase tracking-wider">New</span>
+                      </span>
+                      {!isDone && (
+                        <button
+                          onClick={() => setDeletedNewIndices(prev => { const s = new Set(Array.from(prev)); s.add(i); return s; })}
+                          className="text-gray-300 hover:text-red-500 transition-colors text-[16px] leading-none"
+                          title="Remove this agenda item"
+                        >×</button>
+                      )}
+                    </div>
+                    <div className="px-3 py-2">
+                      <FieldTable
+                        fields={itemFields}
+                        editState={itemEdits}
+                        onEdit={(label, value) => updateAgendaItemField(i, label, value)}
+                        schemaLabels={schemaLabels}
+                        bubbleOptions={bubbleOptions}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+              {/* EXISTING items */}
+              {existingAgendaItems.map((item, i) => {
+                if (deletedExistingIndices.has(i)) return null;
+                const activeNewCount    = newAgendaItems.filter((_, j) => !deletedNewIndices.has(j)).length;
+                const existingPos       = existingAgendaItems.slice(0, i + 1).filter((_, j) => !deletedExistingIndices.has(j)).length;
+                const positionIdx       = activeNewCount + existingPos;
+                const enriched = enrichedExistingAgendaItems[i] ?? item;
+                const baTitle    = stripStatusPrefix(item.title);
+                const naicTitle  = enriched.official_title ? stripStatusPrefix(enriched.official_title) : "";
+                const baRef      = enriched.reference_id ? stripStatusPrefix(enriched.reference_id) : "";
+                const officialId = enriched.official_id ?? "";
+                const topics     = canonicalizeTopics(enriched.chronicle_topics ?? []);
+                const itemFields: FieldEntry[] = [
+                  { label: "BA title",   agentField: "agenda_item_bridgeway_title[].agenda_item_title", source: "doc_extraction", value: baTitle,    readOnly: true },
+                  { label: "NAIC Title", agentField: "agenda_item_title_official[].official_title",     source: "doc_extraction", value: naicTitle,  readOnly: true },
+                  { label: "BA Ref #",   agentField: "agenda_item_standardized_id[].standardized_id",   source: "doc_extraction", value: baRef,      readOnly: true },
+                  { label: "Ref #",      agentField: "agenda_item_official_id[].official_id",           source: "doc_extraction", value: officialId, readOnly: true },
+                  {
+                    label: "Topics - dt",
+                    agentField: "chronicle_topic",
+                    source: "doc_extraction",
+                    topics,
+                    readOnly: true,
+                  },
+                ];
+                const statusLabel = (item.status || "Existing").toLowerCase() === "updated" ? "Updated" : "Existing";
+                return (
+                  <div key={`existing-${i}`} className="rounded-md border border-gray-200">
+                    <div className="flex items-center justify-between px-3 py-1.5 bg-gray-50 border-b border-gray-200 rounded-t-md">
+                      <span className="text-[11px] font-semibold text-gray-600">
+                        Agenda Item {positionIdx}
+                        <span className="ml-1.5 text-[9px] font-medium bg-blue-100 text-blue-700 rounded px-1.5 py-0.5 uppercase tracking-wider">{statusLabel}</span>
+                        <span className="ml-1 text-[9px] font-medium text-gray-400 italic">(link only)</span>
+                      </span>
+                      {!isDone && (
+                        <button
+                          onClick={() => setDeletedExistingIndices(prev => { const s = new Set(Array.from(prev)); s.add(i); return s; })}
+                          className="text-gray-300 hover:text-red-500 transition-colors text-[16px] leading-none"
+                          title="Don't link this existing agenda item"
+                        >×</button>
+                      )}
+                    </div>
+                    <div className="px-3 py-2">
+                      <FieldTable
+                        fields={itemFields}
+                        editState={{}}
+                        onEdit={() => {}}
+                        schemaLabels={schemaLabels}
+                        bubbleOptions={bubbleOptions}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {sections.agenda_items.status === "error" && sections.agenda_items.error && (
+              <div className="text-[11px] text-red-700 bg-red-50 border-t border-red-200 px-4 py-2 leading-relaxed">
+                {sections.agenda_items.error}
+              </div>
+            )}
+            {sections.agenda_items.status !== "done" && (
+              <div className="flex justify-end px-4 pb-3">
+                <button
+                  onClick={() => handleCreateAgendaItems()}
+                  disabled={sections.agenda_items.status === "loading"}
+                  className="text-[11px] font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-md px-3 py-1.5 transition-colors"
+                >
+                  {buttonLabel}
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* ── Library item section ───────────────────────────────────────── */}
+      {libAction && (libItemDeleted
+        ? (
+          <details className="rounded-md border border-amber-200 bg-amber-50">
+            <summary className="cursor-pointer select-none px-3 py-2 text-[12px] font-medium text-amber-900 hover:bg-amber-100 rounded-md flex items-center gap-1.5">
+              <svg className="w-3.5 h-3.5 flex-shrink-0 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M9 14l-4-4 4-4M5 10h11a4 4 0 014 4v2" />
+              </svg>
+              Deleted library item
+              <span className="text-amber-700 font-normal text-[11px]">(click to expand and restore)</span>
+            </summary>
+            <ul className="px-3 pb-2 border-t border-amber-200">
+              <li className="flex items-center gap-2 text-[11px] text-gray-700 py-1.5">
+                <span className="flex-1 truncate" title={safeStr(libPreview.title) || libItemTitle || ""}>
+                  <span className="text-[9px] font-medium bg-purple-100 text-purple-700 rounded px-1.5 py-0.5 uppercase tracking-wider mr-1.5">Library Item</span>
+                  {safeStr(libPreview.title) || libItemTitle || "(untitled)"}
+                </span>
+                <button
+                  onClick={() => setLibItemDeleted(false)}
+                  className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 whitespace-nowrap px-2 py-0.5 rounded hover:bg-indigo-50"
+                  title="Restore the library item"
+                >
+                  ↩ Restore
+                </button>
+              </li>
+            </ul>
+          </details>
+        )
+        : (
+          <div className="space-y-1.5 relative">
+            {sections.library_item.status !== "done" && (
+              <button
+                onClick={() => setLibItemDeleted(true)}
+                className="absolute top-2 right-2 z-10 text-gray-300 hover:text-red-500 transition-colors text-[16px] leading-none bg-white rounded-full w-5 h-5 flex items-center justify-center shadow-sm border border-gray-200"
+                title="Remove the library item from this publish"
+              >×</button>
+            )}
+            {sections.library_item.status === "error" && sections.library_item.error && (
+              <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2 leading-relaxed">
+                {sections.library_item.error}
+              </div>
+            )}
+            {libTypeWarning && (
+              <div className={`text-[11px] rounded-md px-3 py-2 leading-relaxed border ${libTypeWarning.severity === "error" ? "text-red-700 bg-red-50 border-red-200" : "text-amber-700 bg-amber-50 border-amber-200"}`}>
+                <div className="font-semibold">
+                  {libTypeWarning.severity === "error" ? "✕" : "⚠"} Type: {libTypeWarning.message}
+                </div>
+                {libTypeWarning.unresolved.length > 0 && (
+                  <div className="mt-1 font-mono text-[10px] opacity-75">
+                    → {libTypeWarning.unresolved.join(", ")}
+                  </div>
+                )}
+              </div>
+            )}
+            <Section
+              title={effectiveLibAction === "create" ? "Create Library Item" : "Update Library Item"}
+              subtitle={safeStr(libPreview.title) || libItemTitle || undefined}
+              subtitleHref={libItemUrl || safeStr(libPreview.url) || undefined}
+              objectType="Library Item"
+              system="Bubble"
+              action={effectiveLibAction}
+              fields={libFields}
+              editState={libEdits}
+              onEdit={(label, value) => setLibEdits(prev => ({ ...prev, [label]: value }))}
+              sectionState={sections.library_item}
+              onPublish={() => handlePublishLibItem()}
+              currentRecord={libRecord}
+              isLoadingRecord={loadingLibRecord}
+              schemaLabels={schemaLabels}
+              bubbleOptions={bubbleOptions}
+              vectorStoreOptions={libraryVectorStoreOptions}
+              fallbackNotice={libFallbackToCreate
+                ? "No matching record found in Bubble — a new library item will be created."
+                : undefined}
+            />
+          </div>
+        )
+      )}
+
+      {/* ── Standalone document section (when no libAction but a doc url exists) */}
+      {!libAction && !hasTranscript && hasDocument && (
+        <Section
+          title="Publish Document"
+          subtitle={libItemTitle || undefined}
+          subtitleHref={libItemUrl || undefined}
+          objectType="Library Document"
+          system="Newsreel"
+          action={null}
+          fields={documentFields}
+          editState={{}}
+          onEdit={() => {}}
+          sectionState={kbIngestState["newsreel-generation:ART"] ?? { status: "idle" }}
+          schemaLabels={schemaLabels}
+          bubbleOptions={bubbleOptions}
+          vectorStoreOptions={libraryVectorStoreOptions}
+        />
+      )}
+    </div>
+  );
+
+  if (isOnlyCard) return inner;
+
+  // Multi-sibling: wrap in collapsible <details>. Only one DOM frame per card.
+  const summaryTitle = safeStr(libPreview.title) || libItemTitle || siblingUrl || "(untitled library item)";
+  const actionBadge = effectiveLibAction === "create" ? "NEW" : effectiveLibAction === "update" ? "UPDATE" : null;
+  const statusDot =
+    sections.library_item.status === "done"  ? "bg-green-500" :
+    sections.library_item.status === "error" ? "bg-red-500"   :
+    sections.library_item.status === "loading" ? "bg-amber-400 animate-pulse" :
+                                                "bg-gray-300";
+  return (
+    <details className="rounded-lg border border-gray-200 overflow-hidden" open={defaultExpanded}>
+      <summary className="cursor-pointer list-none px-4 py-2.5 bg-gray-50 border-b border-gray-200 flex items-center gap-2 hover:bg-gray-100 transition-colors">
+        <svg className="w-3 h-3 text-gray-400 shrink-0 transition-transform group-open:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+          <path strokeLinecap="round" strokeLinejoin="round" d="M9 5l7 7-7 7" />
+        </svg>
+        <span className={`inline-block w-2 h-2 rounded-full shrink-0 ${statusDot}`} title={sections.library_item.status} />
+        <span className="text-[12px] font-semibold text-gray-700 truncate flex-1" title={summaryTitle}>
+          {summaryTitle}
+        </span>
+        {actionBadge && (
+          <span className={`text-[9px] font-bold uppercase tracking-wider rounded px-1.5 py-0.5 border shrink-0 ${
+            actionBadge === "NEW"
+              ? "bg-green-100 text-green-700 border-green-200"
+              : "bg-blue-100 text-blue-700 border-blue-200"
+          }`}>{actionBadge}</span>
+        )}
+      </summary>
+      <div className="px-4 py-3">
+        {inner}
+      </div>
+    </details>
+  );
+}
+
+// ─── Main modal ───────────────────────────────────────────────────────────────
+
+export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, onFieldPatched }: ContentGateModalProps) {
+  const bubbleAction  = row.bubble_action as Record<string, unknown> | null | undefined;
+  const eventAction   = (bubbleAction?.event ?? null) as BubbleAction;
+  const eventPreview  = (bubbleAction?.event_preview ?? {}) as Record<string, unknown>;
+  const libPreview    = (bubbleAction?.library_item_preview ?? {}) as Record<string, unknown>;
+  const libAction     = (bubbleAction?.library_item ?? null) as BubbleAction;
+  const alertType     = String(bubbleAction?.notes ?? row.alert_type ?? "");
+  const agentCallId   = String(row.agent_call_id ?? "");
+
+  // siblingRows carries the full consolidated-group context — reserved for future
+  // per-sibling display features.
+  void siblingRows;
+
+  // Deduped + ordered library-item cards. Each sibling with a library action
+  // becomes its own card. When librarySiblings is empty or undefined, fall back
+  // to a single-card array containing just `row` so the single-sibling case
+  // behaves identically to pre-multi-doc.
+  const libraryCards: AlertRow[] = (librarySiblings && librarySiblings.length > 0)
+    ? librarySiblings
+    : [row];
+  const urlKey = (r: AlertRow): string =>
+    String(r.library_item_url ?? "").trim() || `__no_url__::${String(r.agent_call_id ?? "")}`;
+
+  // ─── Shared reference data (schema labels + Bubble options) ─────────────────
+  const [schemaLabels, setSchemaLabels] = useState<Record<string, string> | null>(null);
+  useEffect(() => {
+    fetch("/api/schema", { cache: "no-store" })
+      .then(r => r.json())
+      .then((d: { labels?: Record<string, string> | null }) => setSchemaLabels(d.labels ?? null))
+      .catch(() => {});
+  }, []);
+  const [bubbleOptions, setBubbleOptions] = useState<BubbleOptionsMap>({
+    organization: undefined, chronicletopic: undefined,
+    libraryitemtype: undefined, calendaritemtype: undefined,
+  });
+  useEffect(() => {
+    const types: BubbleOptionsType[] = ["organization", "chronicletopic", "libraryitemtype", "calendaritemtype"];
+    for (const t of types) {
+      fetch(`/api/bubble/options?type=${t}`)
+        .then(r => r.json())
+        .then((d: { options?: BubbleOption[] }) => {
+          setBubbleOptions(prev => ({ ...prev, [t]: d.options ?? [] }));
+        })
+        .catch(() => setBubbleOptions(prev => ({ ...prev, [t]: [] })));
+    }
+  }, []);
+
+  // ─── Pre-flight validation (shared across all cards; Phase 3 can split per-url)
+  const [validation, setValidation] = useState<ValidationResult | null | "loading">(null);
+  const [validationPopup, setValidationPopup] = useState<ValidationPopup | null>(null);
+  const hasAnyLibAction = libraryCards.some(r => (r.bubble_action as Record<string, unknown> | undefined)?.library_item);
+  const hasBubbleSections = !!(eventAction || hasAnyLibAction);
+  useEffect(() => {
+    if (!hasBubbleSections || !agentCallId) return;
+    setValidation("loading");
+    fetch(`/api/bubble/validate?agent_call_id=${encodeURIComponent(agentCallId)}`)
+      .then(r => r.json() as Promise<ValidationResult>)
+      .then(d => setValidation(d))
+      .catch(() => setValidation(null));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentCallId]);
+
+  // ─── Aggregated state reported upward by the sibling cards ────────────────
+  const [libIdsByUrl, setLibIdsByUrl] = useState<Record<string, string>>({});
+  const [topicsByUrl, setTopicsByUrl] = useState<Record<string, string[]>>({});
+  const [libSectionsByUrl, setLibSectionsByUrl] = useState<Record<string, { library_item: SectionState; agenda_items: SectionState }>>({});
+
+  const onLibIdStamped = React.useCallback((url: string, libId: string) => {
+    setLibIdsByUrl(prev => ({ ...prev, [url]: libId }));
+  }, []);
+  const onTopicsStamped = React.useCallback((url: string, topics: string[]) => {
+    setTopicsByUrl(prev => ({ ...prev, [url]: topics }));
+  }, []);
+  const onLibSectionChanged = React.useCallback((url: string, which: "library_item" | "agenda_items", state: SectionState) => {
+    setLibSectionsByUrl(prev => ({
+      ...prev,
+      [url]: {
+        library_item: prev[url]?.library_item ?? { status: "idle" },
+        agenda_items: prev[url]?.agenda_items ?? { status: "idle" },
+        [which]: state,
+      },
+    }));
+  }, []);
+  const openValidationPopup = React.useCallback((p: ValidationPopup) => {
+    setValidationPopup(p);
+  }, []);
+  // The card passes its url along with its patch so modal consumers can
+  // distinguish which sibling's row was updated. Phase 2 forwards the patch
+  // straight through — AlertsTable already overlays by composite row key.
+  const onFieldPatchedSibling = React.useCallback((_url: string, fields: Partial<AlertRow>) => {
+    void _url;
+    onFieldPatched(fields);
+  }, [onFieldPatched]);
+
+  // Union of topics across siblings — the event uses this for its Chronicle
+  // Topics display and publish payload.
+  const unionedTopics = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const list of Object.values(topicsByUrl)) {
+      for (const t of list) {
+        if (!seen.has(t)) { seen.add(t); out.push(t); }
+      }
+    }
+    return out;
+  }, [topicsByUrl]);
+  // libIdsByUrl is referenced via onLibIdStamped — kept in state so future
+  // Phase 3 wiring can use it for the event's `agenda` array without touching
+  // the aggregation layer. void it to silence the unused-var lint for now.
+  void libIdsByUrl;
+
+  // ─── Event section state + handler ────────────────────────────────────────
+  const EVENT_ALWAYS_UPDATED = ["Chronicle Topics", "Linked Agenda Items", "Agenda"];
+  const eventChangedLabels = useMemo(() => {
+    if (eventAction !== "update") return new Set<string>();
+    const set = changedLabelsFromPreview((eventPreview.fields ?? {}) as Record<string, unknown>);
+    for (const label of EVENT_ALWAYS_UPDATED) set.add(label);
+    return set;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [eventAction, eventPreview]);
+
+  const effectiveEventPreview = useMemo(() => {
+    const raw = eventPreview;
+    const t = (validation && validation !== "loading") ? validation.effectiveEventTitle : null;
+    if (!t) return raw;
+    return { ...raw, title: t };
+  }, [eventPreview, validation]);
+
+  const [eventEdits, setEventEdits] = useState<Record<string, string>>({});
+  const [eventRecord, setEventRecord]               = useState<BubbleRecord | null>(null);
+  const [loadingEventRecord, setLoadingEventRecord] = useState(false);
+  const [eventDeleted, setEventDeleted] = useState<boolean>(false);
+  const [eventSection, setEventSection] = useState<SectionState>({ status: row.bubble_event_id ? "done" : "idle" });
+
+  useEffect(() => {
+    if (eventAction !== "update" || !agentCallId) return;
+    setLoadingEventRecord(true);
+    fetch(`/api/bubble/record?agent_call_id=${encodeURIComponent(agentCallId)}&object_type=calendaritem`)
+      .then(r => r.json() as Promise<BubbleRecord>)
+      .then(d => setEventRecord(d))
+      .catch(e => setEventRecord({ found: false, error: String(e) }))
+      .finally(() => setLoadingEventRecord(false));
+  }, [agentCallId, eventAction]);
+
+  const eventFallbackToCreate = eventAction === "update" && !loadingEventRecord && eventRecord != null && !eventRecord.found;
+  const effectiveEventAction  = eventFallbackToCreate ? "create" : eventAction;
+
+  // For the event's "Linked Agenda Items" display: union of every sibling's
+  // agenda_item_previews. This is the display-only approximation of what each
+  // sibling card will create. The actual Bubble link ids come from each card
+  // after it publishes (stored on each row's `eidarix_agenda_item_ids`).
+  const displayedAgendaItemsForEvent: AgendaItemPreview[] = useMemo(() => {
+    const seen = new Set<string>();
+    const out: AgendaItemPreview[] = [];
+    for (const r of libraryCards) {
+      const ba = r.bubble_action as Record<string, unknown> | undefined;
+      const items = (ba?.agenda_item_previews ?? []) as AgendaItemPreview[];
+      for (const item of items) {
+        const key = `${item.title}::${item.status ?? ""}`;
+        if (!seen.has(key)) { seen.add(key); out.push(item); }
+      }
+    }
+    return out;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [libraryCards.map(r => urlKey(r)).join("|")]);
+
+  const eventFields = useMemo(() => {
+    const ep = { ...effectiveEventPreview } as Record<string, unknown>;
+    const r = row as Record<string, unknown>;
+    if (!notNA(safeStr(ep.start_datetime))) ep.start_datetime = safeStr(r.event_start_date_time ?? r.event_start_date_time_et);
+    if (!notNA(safeStr(ep.end_datetime)))   ep.end_datetime   = safeStr(r.event_end_date_time   ?? r.event_end_date_time_et);
+    return buildEventFields(ep, libPreview, libAction, alertType, eventChangedLabels, displayedAgendaItemsForEvent);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveEventPreview, libPreview, libAction, alertType, eventChangedLabels, displayedAgendaItemsForEvent]);
+
+  function setEventSectionState(status: SectionStatus, error?: string) {
+    setEventSection({ status, error });
+  }
+
+  async function patchBubbleActionPrimary(previewKey: string, updatedPreview: Record<string, unknown>) {
+    const updated = { ...(bubbleAction ?? {}), [previewKey]: updatedPreview };
+    await fetch("/api/alerts/patch-row", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ agent_call_id: agentCallId, fields: { bubble_action: updated } }),
+    });
+    onFieldPatched({ bubble_action: updated });
+  }
+
+  async function callEventSync(skipValidation: boolean): Promise<Record<string, unknown>> {
+    const resp = await fetch("/api/bubble/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ agent_call_id: agentCallId, action: "event", ...(skipValidation && { skip_validation: true }) }),
+    });
+    const data = await resp.json() as Record<string, unknown>;
+    if (!resp.ok) throw Object.assign(new Error(String(data.error ?? "Sync failed")), { isValidation: resp.status === 400 && !data.ok, data });
+    if (!data.ok) throw new Error(String(data.error ?? "Sync failed"));
+    return data;
+  }
+
+  // Event publish gate: every sibling that proposes a library action must have
+  // its library_item section === "done". When no sibling has a library action,
+  // the event can publish standalone.
+  function anyLibNotDone(): boolean {
+    for (const r of libraryCards) {
+      const ba = r.bubble_action as Record<string, unknown> | undefined;
+      if (!ba?.library_item) continue;
+      const s = libSectionsByUrl[urlKey(r)];
+      if (!s || s.library_item.status !== "done") return true;
+    }
+    return false;
+  }
+
+  async function handlePublishEvent(skipValidation = false) {
+    if (anyLibNotDone()) {
+      setEventSectionState("error", "Publish every library item first — the event must link to them.");
+      return;
+    }
+    setEventSectionState("loading");
+    try {
+      if (eventFallbackToCreate) {
+        const updatedAction = { ...(bubbleAction ?? {}), event: "create" as const };
+        await fetch("/api/alerts/patch-row", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ agent_call_id: agentCallId, fields: { bubble_action: updatedAction } }),
+        });
+        onFieldPatched({ bubble_action: updatedAction } as Partial<AlertRow>);
+      }
+      const effectiveEventEdits = { ...eventEdits };
+      if (effectiveEventEdits["Chronicle Topics"] === undefined) {
+        const computedTopics = unionedTopics.length > 0
+          ? unionedTopics
+          : allLibraryItemTopics(eventPreview, displayedAgendaItemsForEvent);
+        if (computedTopics.length > 0) {
+          effectiveEventEdits["Chronicle Topics"] = multiToEditValue(computedTopics);
+        }
+      }
+      if (Object.keys(effectiveEventEdits).length > 0) {
+        const updated = applyEditsToPreview(eventPreview, effectiveEventEdits, EVENT_EDIT_MAP);
+        await patchBubbleActionPrimary("event_preview", updated);
+      }
+      let result: Record<string, unknown>;
+      try {
+        result = await callEventSync(skipValidation);
+      } catch (err) {
+        const e = err as Error & { isValidation?: boolean; data?: Record<string, unknown> };
+        if (e.isValidation) {
+          setEventSectionState("idle");
+          setValidationPopup({ section: "event", message: e.message, onConfirm: () => { setValidationPopup(null); void handlePublishEvent(true); } });
+          return;
+        }
+        throw err;
+      }
+      if (!result.bubble_event_id) {
+        throw new Error(String(result.error ?? "Event was not created/updated — no ID returned from Eidarix"));
+      }
+      setEventSectionState("done");
+      onFieldPatched({ bubble_sync_status: "syncing", bubble_event_id: result.bubble_event_id as string });
+    } catch (err) {
+      setEventSectionState("error", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ─── Transcript KB state (modal-level — one transcript per event) ─────────
+  const seedTranscriptKbState = React.useCallback((): Record<string, SectionState> => {
+    const seeded: Record<string, SectionState> = {};
+    if (row.ingest_status === "approved") {
+      seeded["newsreel-generation:ART"] = { status: "done" };
+    }
+    return seeded;
+  }, [row]);
+  const [transcriptKbState, setTranscriptKbState] = useState<Record<string, SectionState>>(seedTranscriptKbState);
+  function setTranscriptKbStatus(namespace: string, next: Partial<SectionState> & { status: SectionStatus }) {
+    setTranscriptKbState(prev => ({ ...prev, [namespace]: next }));
+  }
+
+  async function handlePublishTranscript(namespace: string = "newsreel-generation:ART") {
+    setTranscriptKbStatus(namespace, { status: "loading" });
+    try {
+      const resp = await fetch("/api/ingest/approve-transcript", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_call_id: agentCallId, namespace }),
+      });
+      const data = await resp.json() as Record<string, unknown>;
+      if (!resp.ok) throw new Error(String(data.error ?? "Ingest failed"));
+      const status = String(data.status ?? "");
+      if (status === "duplicate") {
+        setTranscriptKbStatus(namespace, {
+          status: "duplicate",
+          existing_namespace: String(data.existing_namespace ?? ""),
+          existing_title: data.existing_title ? String(data.existing_title) : undefined,
+          detail: data.detail ? String(data.detail) : undefined,
+        });
+        return;
+      }
+      setTranscriptKbStatus(namespace, { status: "done" });
+      if (namespace === "newsreel-generation:ART") {
+        onFieldPatched({ ingest_status: "approved" });
+      }
+    } catch (err) {
+      setTranscriptKbStatus(namespace, { status: "error", error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  const transcriptKey = String((row.transcript_s3_key ?? row.manual_transcript_s3_key) ?? "");
+  const hasTranscript = !!transcriptKey && row.alert_type === "New Meeting Transcript Available";
+
+  const transcriptVectorStoreOptions = useMemo((): VectorStoreOption[] => {
+    if (!hasTranscript) return [];
+    const destinations: Array<{ value: string; label: string }> = [
+      { value: "newsreel-generation:ART",     label: "Newsreel Generation" },
+      { value: "naic-proceedings",            label: "NAIC Proceedings" },
+      { value: "ba:NAIC Guidelines",          label: "NAIC Guidelines" },
+      { value: "ba:International Guidelines", label: "International Guidelines" },
+      { value: "ba:Rating Agencies",          label: "Rating Agencies" },
+      { value: "ba:chronicles",               label: "ART Chronicles" },
+      { value: "ba:newsreels",                label: "ART Newsreels" },
+    ];
+    return destinations.map(dest => ({
+      value: dest.value,
+      label: dest.label,
+      onSelect: () => void handlePublishTranscript(dest.value),
+      state: transcriptKbState[dest.value] ?? { status: "idle" as SectionStatus },
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasTranscript, transcriptKbState]);
+
   const transcriptFields: FieldEntry[] = [
     { label: "Destination", agentField: "—", source: "derived", value: "Newsreel Knowledge Base", readOnly: true },
   ];
   if (transcriptKey) transcriptFields.push({ label: "File", agentField: "transcript_s3_key", source: "transcript", value: transcriptKey.split("/").pop() ?? transcriptKey, readOnly: true });
 
-  const hasAnySection = !!(eventAction || libAction || hasAgenda || hasTranscript || hasDocument);
+  function dismissValidation() {
+    if (!validationPopup) return;
+    if (validationPopup.section === "event") setEventSectionState("idle");
+    setValidationPopup(null);
+  }
+
+  const hasAnySection = !!(eventAction || hasAnyLibAction || hasTranscript);
 
   return (
     <div
@@ -2248,349 +2690,28 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
             <ValidationBanner result={validation} />
           )}
 
+          {/* ── Library cards — one per sibling ──────────────────────────── */}
+          {libraryCards.map((sibRow, idx) => (
+            <LibraryItemAndAgendaCard
+              key={urlKey(sibRow)}
+              sibRow={sibRow}
+              sharedPrimary={row}
+              agentCallId={agentCallId}
+              defaultExpanded={idx === 0}
+              isOnlyCard={libraryCards.length === 1}
+              schemaLabels={schemaLabels}
+              bubbleOptions={bubbleOptions}
+              validation={validation}
+              eventAction={eventAction}
+              onFieldPatchedSibling={onFieldPatchedSibling}
+              onLibIdStamped={onLibIdStamped}
+              onTopicsStamped={onTopicsStamped}
+              onLibSectionChanged={onLibSectionChanged}
+              openValidationPopup={openValidationPopup}
+            />
+          ))}
 
-          {(hasAnyAgenda || (hasAgenda && (deletedNewIndices.size + deletedExistingIndices.size > 0))) && (() => {
-            const isDone = sections.agenda_items.status === "done";
-            const newCount      = activeNewAgendaItems.length;
-            const existingCount = activeExistingAgendaItems.length;
-            const totalCount    = newCount + existingCount;
-            // Build a case-insensitive Set of exact Bubble topic names so each mini-card
-            // can flag its own unresolved topics inline (instead of a single aggregated
-            // warning on the parent card). Only once the list has actually loaded —
-            // otherwise every topic looks "unresolved" until the fetch finishes.
-            const topicList = bubbleOptions.chronicletopic;
-            const topicsLoaded = Array.isArray(topicList);
-            // Normalize both sides so NBSP / collapsed-whitespace variants match
-            // (e.g. Bubble Title "ALM Derivatives & Derivative Investments"
-            // vs agent output "ALM Derivatives & Derivative Investments").
-            // (bubbleTopicNameSet removed — all lookups now go through
-            // `lookupTopicWithArticle(canonicalByKey, name)` so we don't need
-            // the separate Set.)
-            // normalized-key → canonical Bubble Title (preserving the real NBSPs
-            // etc.) so we can upgrade an agent-emitted topic to its exact
-            // Bubble spelling. Without this the SearchableCombobox fails to
-            // pre-check the row even when the topic actually matches.
-            const canonicalByKey = new Map(
-              (topicList ?? []).map(o => [normalizeTopicKey(o.name), o.name])
-            );
-            // Agent-emitted topics that have no fuzzy/canonical match against the
-            // live Bubble chronicletopic list are dropped silently. Rationale:
-            // the user asked (2026-12-07) to leave the field blank when there's
-            // no semantic match rather than pre-populating the input with a
-            // non-existent topic the user would have to manually delete. Only
-            // the matched, canonicalised names survive — so the SearchableCombobox
-            // pre-selects nothing when the agent's topic string is unknown, and
-            // the user can pick a real Bubble topic from the dropdown.
-            //
-            // While the list is still loading we pass topics through unchanged
-            // so the UI doesn't flash an empty state mid-load.
-            const canonicalizeTopics = (topics: string[] | undefined): string[] => {
-              if (!topicsLoaded) return topics ?? [];
-              if (!topics) return [];
-              const out: string[] = [];
-              const seen = new Set<string>();
-              for (const t of topics) {
-                const canonical = lookupTopicWithArticle(canonicalByKey, t);
-                if (canonical === undefined) continue;   // no semantic match → drop
-                if (seen.has(canonical)) continue;
-                seen.add(canonical);
-                out.push(canonical);
-              }
-              return out;
-            };
-            // Neutral card title — each mini-card carries its own NEW/EXISTING badge.
-            const headerLabel = `${totalCount} Agenda Item${totalCount !== 1 ? "s" : ""}`;
-            const buttonLabel =
-              sections.agenda_items.status === "loading" ? "Working…" :
-              newCount > 0 && existingCount > 0 ? `Create ${newCount}, link ${existingCount}` :
-              newCount > 0                       ? `Create ${newCount} Agenda Item${newCount !== 1 ? "s" : ""}` :
-                                                   `Link ${existingCount} existing`;
-            return (
-            <div className="rounded-lg border border-green-200">
-              <div className="flex items-center justify-between px-4 py-2.5 bg-green-50 rounded-t-lg">
-                <div className="flex items-center gap-2">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-600">Bubble</span>
-                  <span className="text-[11px] text-gray-400">›</span>
-                  <span className="text-[12px] font-semibold text-gray-700">{headerLabel}</span>
-                </div>
-                {sections.agenda_items.status === "done" ? (
-                  <span className="text-[11px] text-green-600 font-semibold">✓ Done</span>
-                ) : sections.agenda_items.status === "error" ? (
-                  <span className="text-[11px] text-red-500 font-medium">✕ Failed</span>
-                ) : null}
-              </div>
-
-              {/* Item list — new items (editable) first, then existing items (read-only, deletable) */}
-              <div className="px-4 py-3 space-y-3">
-                {/* ── Deleted agenda items tray — restore UI, pinned at top so it's never hidden below the fold */}
-                {!isDone && (deletedNewIndices.size + deletedExistingIndices.size > 0) && (() => {
-                  const deletedNew = Array.from(deletedNewIndices)
-                    .map(i => ({ kind: "new" as const, i, item: newAgendaItems[i] }))
-                    .filter(e => e.item);
-                  const deletedExisting = Array.from(deletedExistingIndices)
-                    .map(i => ({ kind: "existing" as const, i, item: existingAgendaItems[i] }))
-                    .filter(e => e.item);
-                  const deleted = [...deletedNew, ...deletedExisting];
-                  const n = deleted.length;
-                  const restoreNew = (i: number) =>
-                    setDeletedNewIndices(prev => { const s = new Set(Array.from(prev)); s.delete(i); return s; });
-                  const restoreExisting = (i: number) =>
-                    setDeletedExistingIndices(prev => { const s = new Set(Array.from(prev)); s.delete(i); return s; });
-                  return (
-                    <details className="rounded-md border border-amber-200 bg-amber-50">
-                      <summary className="cursor-pointer select-none px-3 py-2 text-[12px] font-medium text-amber-900 hover:bg-amber-100 rounded-md flex items-center gap-1.5">
-                        <svg className="w-3.5 h-3.5 flex-shrink-0 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M9 14l-4-4 4-4M5 10h11a4 4 0 014 4v2" />
-                        </svg>
-                        Deleted {n === 1 ? "1 agenda item" : `${n} agenda items`}
-                        <span className="text-amber-700 font-normal text-[11px]">(click to expand and restore)</span>
-                      </summary>
-                      <ul className="px-3 pb-2 space-y-1 border-t border-amber-200">
-                        {deleted.map(entry => {
-                          const title = stripStatusPrefix(entry.item.title) || "(untitled)";
-                          const badge = entry.kind === "new"
-                            ? <span className="text-[9px] font-medium bg-green-100 text-green-700 rounded px-1.5 py-0.5 uppercase tracking-wider">New</span>
-                            : <span className="text-[9px] font-medium bg-blue-100 text-blue-700 rounded px-1.5 py-0.5 uppercase tracking-wider">{(entry.item.status || "Existing").toLowerCase() === "updated" ? "Updated" : "Existing"}</span>;
-                          return (
-                            <li key={`del-${entry.kind}-${entry.i}`} className="flex items-center gap-2 text-[11px] text-gray-700 py-1">
-                              <span className="flex-1 truncate flex items-center gap-1.5" title={title}>
-                                {badge}
-                                <span>{title}</span>
-                              </span>
-                              <button
-                                onClick={() => entry.kind === "new" ? restoreNew(entry.i) : restoreExisting(entry.i)}
-                                className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 whitespace-nowrap px-2 py-0.5 rounded hover:bg-indigo-50"
-                                title="Restore this agenda item"
-                              >
-                                ↩ Restore
-                              </button>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </details>
-                  );
-                })()}
-
-                {/* NEW items — editable fields + delete */}
-                {newAgendaItems.map((item, i) => {
-                  if (deletedNewIndices.has(i)) return null;
-                  const positionIdx = (() => {
-                    const newBefore = newAgendaItems.slice(0, i + 1).filter((_, j) => !deletedNewIndices.has(j)).length;
-                    return newBefore;
-                  })();
-                  const itemEdits = agendaItemEdits[i] ?? {};
-                  const enriched = enrichedNewAgendaItems[i] ?? item;
-                  const baTitle    = stripStatusPrefix(item.title);
-                  const naicTitle  = enriched.official_title ? stripStatusPrefix(enriched.official_title) : "";
-                  const baRef      = enriched.reference_id ? stripStatusPrefix(enriched.reference_id) : "";
-                  const officialId = enriched.official_id ?? "";
-                  const editedTopics = multiFromEditValue(itemEdits["Chronicle Topics"]);
-                  // Upgrade to canonical Bubble spelling (handles NBSP) so the
-                  // combobox pre-selects correctly and the warning doesn't fire.
-                  const topics = canonicalizeTopics(editedTopics ?? (enriched.chronicle_topics ?? []));
-
-                  const itemFields: FieldEntry[] = [
-                    { label: "BA title",   agentField: "agenda_item_bridgeway_title[].agenda_item_title", source: "doc_extraction", value: baTitle,    readOnly: isDone },
-                    { label: "NAIC Title", agentField: "agenda_item_title_official[].official_title",     source: "doc_extraction", value: naicTitle,  readOnly: isDone },
-                    { label: "BA Ref #",   agentField: "agenda_item_standardized_id[].standardized_id",   source: "doc_extraction", value: baRef,      readOnly: isDone },
-                    { label: "Ref #",      agentField: "agenda_item_official_id[].official_id",           source: "doc_extraction", value: officialId, readOnly: isDone },
-                    {
-                      label: "Topics - dt",
-                      agentField: "chronicle_topic",
-                      source: "doc_extraction",
-                      topics,
-                      ...(isDone ? { readOnly: true as const } : { combobox: { type: "chronicletopic" as const, mode: "multi" as const } }),
-                    },
-                  ];
-
-                  return (
-                    <div key={`new-${i}`} className="rounded-md border border-gray-200">
-                      <div className="flex items-center justify-between px-3 py-1.5 bg-gray-50 border-b border-gray-200 rounded-t-md">
-                        <span className="text-[11px] font-semibold text-gray-600">
-                          Agenda Item {positionIdx}
-                          <span className="ml-1.5 text-[9px] font-medium bg-green-100 text-green-700 rounded px-1.5 py-0.5 uppercase tracking-wider">New</span>
-                        </span>
-                        {!isDone && (
-                          <button
-                            onClick={() => setDeletedNewIndices(prev => { const s = new Set(Array.from(prev)); s.add(i); return s; })}
-                            className="text-gray-300 hover:text-red-500 transition-colors text-[16px] leading-none"
-                            title="Remove this agenda item"
-                          >×</button>
-                        )}
-                      </div>
-                      <div className="px-3 py-2">
-                        <FieldTable
-                          fields={itemFields}
-                          editState={itemEdits}
-                          onEdit={(label, value) => updateAgendaItemField(i, label, value)}
-                          schemaLabels={schemaLabels}
-                          bubbleOptions={bubbleOptions}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {/* EXISTING items — read-only fields (editing wouldn't affect the Bubble record),
-                    but × delete still works to exclude from the link set */}
-                {existingAgendaItems.map((item, i) => {
-                  if (deletedExistingIndices.has(i)) return null;
-                  const activeNewCount    = newAgendaItems.filter((_, j) => !deletedNewIndices.has(j)).length;
-                  const existingPos       = existingAgendaItems.slice(0, i + 1).filter((_, j) => !deletedExistingIndices.has(j)).length;
-                  const positionIdx       = activeNewCount + existingPos;
-                  const enriched = enrichedExistingAgendaItems[i] ?? item;
-                  const baTitle    = stripStatusPrefix(item.title);
-                  const naicTitle  = enriched.official_title ? stripStatusPrefix(enriched.official_title) : "";
-                  const baRef      = enriched.reference_id ? stripStatusPrefix(enriched.reference_id) : "";
-                  const officialId = enriched.official_id ?? "";
-                  const topics     = canonicalizeTopics(enriched.chronicle_topics ?? []);
-
-                  const itemFields: FieldEntry[] = [
-                    { label: "BA title",   agentField: "agenda_item_bridgeway_title[].agenda_item_title", source: "doc_extraction", value: baTitle,    readOnly: true },
-                    { label: "NAIC Title", agentField: "agenda_item_title_official[].official_title",     source: "doc_extraction", value: naicTitle,  readOnly: true },
-                    { label: "BA Ref #",   agentField: "agenda_item_standardized_id[].standardized_id",   source: "doc_extraction", value: baRef,      readOnly: true },
-                    { label: "Ref #",      agentField: "agenda_item_official_id[].official_id",           source: "doc_extraction", value: officialId, readOnly: true },
-                    {
-                      label: "Topics - dt",
-                      agentField: "chronicle_topic",
-                      source: "doc_extraction",
-                      topics,
-                      readOnly: true,
-                    },
-                  ];
-                  const statusLabel = (item.status || "Existing").toLowerCase() === "updated" ? "Updated" : "Existing";
-
-                  return (
-                    <div key={`existing-${i}`} className="rounded-md border border-gray-200">
-                      <div className="flex items-center justify-between px-3 py-1.5 bg-gray-50 border-b border-gray-200 rounded-t-md">
-                        <span className="text-[11px] font-semibold text-gray-600">
-                          Agenda Item {positionIdx}
-                          <span className="ml-1.5 text-[9px] font-medium bg-blue-100 text-blue-700 rounded px-1.5 py-0.5 uppercase tracking-wider">{statusLabel}</span>
-                          <span className="ml-1 text-[9px] font-medium text-gray-400 italic">(link only)</span>
-                        </span>
-                        {!isDone && (
-                          <button
-                            onClick={() => setDeletedExistingIndices(prev => { const s = new Set(Array.from(prev)); s.add(i); return s; })}
-                            className="text-gray-300 hover:text-red-500 transition-colors text-[16px] leading-none"
-                            title="Don't link this existing agenda item"
-                          >×</button>
-                        )}
-                      </div>
-                      <div className="px-3 py-2">
-                        <FieldTable
-                          fields={itemFields}
-                          editState={{}}
-                          onEdit={() => {}}
-                          schemaLabels={schemaLabels}
-                          bubbleOptions={bubbleOptions}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-
-              </div>
-              {/* Error */}
-              {sections.agenda_items.status === "error" && sections.agenda_items.error && (
-                <div className="text-[11px] text-red-700 bg-red-50 border-t border-red-200 px-4 py-2 leading-relaxed">
-                  {sections.agenda_items.error}
-                </div>
-              )}
-              {/* Button */}
-              {sections.agenda_items.status !== "done" && (
-                <div className="flex justify-end px-4 pb-3">
-                  <button
-                    onClick={() => handleCreateAgendaItems()}
-                    disabled={sections.agenda_items.status === "loading"}
-                    className="text-[11px] font-medium text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-md px-3 py-1.5 transition-colors"
-                  >
-                    {buttonLabel}
-                  </button>
-                </div>
-              )}
-            </div>
-            );
-          })()}
-
-          {libAction && (libItemDeleted
-            ? (
-              <details className="rounded-md border border-amber-200 bg-amber-50">
-                <summary className="cursor-pointer select-none px-3 py-2 text-[12px] font-medium text-amber-900 hover:bg-amber-100 rounded-md flex items-center gap-1.5">
-                  <svg className="w-3.5 h-3.5 flex-shrink-0 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M9 14l-4-4 4-4M5 10h11a4 4 0 014 4v2" />
-                  </svg>
-                  Deleted library item
-                  <span className="text-amber-700 font-normal text-[11px]">(click to expand and restore)</span>
-                </summary>
-                <ul className="px-3 pb-2 border-t border-amber-200">
-                  <li className="flex items-center gap-2 text-[11px] text-gray-700 py-1.5">
-                    <span className="flex-1 truncate" title={safeStr(libPreview.title) || libItemTitle || ""}>
-                      <span className="text-[9px] font-medium bg-purple-100 text-purple-700 rounded px-1.5 py-0.5 uppercase tracking-wider mr-1.5">Library Item</span>
-                      {safeStr(libPreview.title) || libItemTitle || "(untitled)"}
-                    </span>
-                    <button
-                      onClick={() => setLibItemDeleted(false)}
-                      className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 whitespace-nowrap px-2 py-0.5 rounded hover:bg-indigo-50"
-                      title="Restore the library item"
-                    >
-                      ↩ Restore
-                    </button>
-                  </li>
-                </ul>
-              </details>
-            )
-            : (
-              <div className="space-y-1.5 relative">
-                {sections.library_item.status !== "done" && (
-                  <button
-                    onClick={() => setLibItemDeleted(true)}
-                    className="absolute top-2 right-2 z-10 text-gray-300 hover:text-red-500 transition-colors text-[16px] leading-none bg-white rounded-full w-5 h-5 flex items-center justify-center shadow-sm border border-gray-200"
-                    title="Remove the library item from this publish"
-                  >×</button>
-                )}
-                {sections.library_item.status === "error" && sections.library_item.error && (
-                  <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2 leading-relaxed">
-                    {sections.library_item.error}
-                  </div>
-                )}
-                {libTypeWarning && (
-                  <div className={`text-[11px] rounded-md px-3 py-2 leading-relaxed border ${libTypeWarning.severity === "error" ? "text-red-700 bg-red-50 border-red-200" : "text-amber-700 bg-amber-50 border-amber-200"}`}>
-                    <div className="font-semibold">
-                      {libTypeWarning.severity === "error" ? "✕" : "⚠"} Type: {libTypeWarning.message}
-                    </div>
-                    {libTypeWarning.unresolved.length > 0 && (
-                      <div className="mt-1 font-mono text-[10px] opacity-75">
-                        → {libTypeWarning.unresolved.join(", ")}
-                      </div>
-                    )}
-                  </div>
-                )}
-                <Section
-                  title={effectiveLibAction === "create" ? "Create Library Item" : "Update Library Item"}
-                  subtitle={safeStr(libPreview.title) || libItemTitle || undefined}
-                  subtitleHref={libItemUrl || safeStr(libPreview.url) || undefined}
-                  objectType="Library Item"
-                  system="Bubble"
-                  action={effectiveLibAction}
-                  fields={libFields}
-                  editState={libEdits}
-                  onEdit={(label, value) => setLibEdits(prev => ({ ...prev, [label]: value }))}
-                  sectionState={sections.library_item}
-                  onPublish={() => handlePublishLibItem()}
-                  currentRecord={libRecord}
-                  isLoadingRecord={loadingLibRecord}
-                  schemaLabels={schemaLabels}
-                  bubbleOptions={bubbleOptions}
-                  vectorStoreOptions={libraryVectorStoreOptions}
-                  fallbackNotice={libFallbackToCreate
-                    ? "No matching record found in Bubble — a new library item will be created."
-                    : undefined}
-                />
-              </div>
-            )
-          )}
-
+          {/* ── Event section (shared across siblings) ───────────────────── */}
           {eventAction && (eventDeleted
             ? (
               <details className="rounded-md border border-amber-200 bg-amber-50">
@@ -2620,16 +2741,16 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
             )
             : (
               <div className="space-y-1.5 relative">
-                {sections.event.status !== "done" && (
+                {eventSection.status !== "done" && (
                   <button
                     onClick={() => setEventDeleted(true)}
                     className="absolute top-2 right-2 z-10 text-gray-300 hover:text-red-500 transition-colors text-[16px] leading-none bg-white rounded-full w-5 h-5 flex items-center justify-center shadow-sm border border-gray-200"
                     title="Remove the calendar event from this publish"
                   >×</button>
                 )}
-                {sections.event.status === "error" && sections.event.error && (
+                {eventSection.status === "error" && eventSection.error && (
                   <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2 leading-relaxed">
-                    {sections.event.error}
+                    {eventSection.error}
                   </div>
                 )}
                 <Section
@@ -2642,7 +2763,7 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
                   fields={eventFields}
                   editState={eventEdits}
                   onEdit={(label, value) => setEventEdits(prev => ({ ...prev, [label]: value }))}
-                  sectionState={sections.event}
+                  sectionState={eventSection}
                   onPublish={() => handlePublishEvent()}
                   currentRecord={eventRecord}
                   isLoadingRecord={loadingEventRecord}
@@ -2656,8 +2777,8 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
             )
           )}
 
-          {/* Standalone vector-store section — only renders when there's no Library Item card to attach to */}
-          {!libAction && hasTranscript && (
+          {/* ── Standalone transcript section (primary row only) ─────────── */}
+          {hasTranscript && (
             <Section
               title="Publish Transcript"
               subtitle={transcriptKey.split("/").pop() || undefined}
@@ -2667,28 +2788,10 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
               fields={transcriptFields}
               editState={{}}
               onEdit={() => {}}
-              sectionState={kbIngestState["newsreel-generation:ART"] ?? { status: "idle" }}
+              sectionState={transcriptKbState["newsreel-generation:ART"] ?? { status: "idle" }}
               schemaLabels={schemaLabels}
               bubbleOptions={bubbleOptions}
-              vectorStoreOptions={libraryVectorStoreOptions}
-            />
-          )}
-
-          {!libAction && !hasTranscript && hasDocument && (
-            <Section
-              title="Publish Document"
-              subtitle={libItemTitle || undefined}
-              subtitleHref={libItemUrl || undefined}
-              objectType="Library Document"
-              system="Newsreel"
-              action={null}
-              fields={documentFields}
-              editState={{}}
-              onEdit={() => {}}
-              sectionState={kbIngestState["newsreel-generation:ART"] ?? { status: "idle" }}
-              schemaLabels={schemaLabels}
-              bubbleOptions={bubbleOptions}
-              vectorStoreOptions={libraryVectorStoreOptions}
+              vectorStoreOptions={transcriptVectorStoreOptions}
             />
           )}
         </div>
@@ -2703,7 +2806,7 @@ export function ContentGateModal({ row, siblingRows, librarySiblings, onClose, o
           </button>
         </div>
 
-        {/* Validation warning popup — shown when pre-ECS check fails */}
+        {/* Validation warning popup */}
         {validationPopup && (
           <div className="absolute inset-0 bg-black/30 flex items-center justify-center z-10 rounded-xl">
             <div className="bg-white rounded-lg shadow-xl border border-gray-200 p-5 mx-6 max-w-sm w-full">

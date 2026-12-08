@@ -925,24 +925,101 @@ will actually happen at sync time.
 
 When a Content-Gate group consolidates (2+ siblings sharing `(agent_call_id,
 event_preview.match_key)` with a non-N/A match_key and `bubble_action.event`
-set), the modal needs to pick a single sibling's `library_item_preview` to
-show in its Library Item card. The clicked row isn't always the right answer
-— b20ab461's pattern is an "Agenda" sibling plus an "Agenda & Materials"
-sibling both referencing the same Dec 3 Blanks (E) Working Group event, and
-the Agenda-only one is the slimmer document.
+set), the modal still carries a single `row` for event-level context
+(datetime, title, alert_title shown in the header). The clicked row isn't
+always the right answer — b20ab461's pattern is an "Agenda" sibling plus
+an "Agenda & Materials" sibling both referencing the same Dec 3 Blanks (E)
+Working Group event, and the Materials sibling is the richer document.
 
-`electPrimary(siblings, clicked)` in `AlertsTable.tsx` scans the siblings for
-any whose `alert_type` or `library_item_preview.title` contains "Materials"
-(case-insensitive) and promotes that row to the modal's primary. Falls back
-to the clicked row when no Materials sibling exists. All three Content Gate
-button sites (Editing / Complete / idle) open with `primaryEffectiveRow`
-(primary + its own `rowOverrides` entry), so the modal carries the Materials
-document's title/URL/type/preview rather than the Agenda-only one.
+`electPrimary(siblings, clicked)` in `AlertsTable.tsx` scans the siblings
+for any whose `alert_type` or `library_item_preview.title` contains
+"Materials" (case-insensitive) and promotes that row to the modal's primary
+(passed as the `row` prop). Falls back to the clicked row when no Materials
+sibling exists. All three Content Gate button sites (Editing / Complete /
+idle) open with `primaryEffectiveRow` (primary + its own `rowOverrides`
+entry).
 
-Single-type groups are unaffected — the clicked row is still the primary.
-Phase 2 (stacked per-library-item cards) can still surface the Agenda-only
-sibling as its own card once it lands; the primary-election step is only
-about which sibling drives the modal's current single library-item slot.
+**Post-Phase 2 (2026-12-08):** the elected primary provides event context
+only. The library-item cards are rendered per-sibling from
+`librarySiblings` — see §11a "Multi-doc library cards".
+
+### Multi-doc library cards (Phase 2 — 2026-12-08)
+
+Consolidated sibling groups where N distinct documents point to the same
+meeting are rendered as N stacked library cards inside the Content Gate.
+`AlertsTable.getLibrarySiblings(cgSiblings)` dedups and orders the list:
+
+- Keep only rows that propose a library-item action
+  (`bubble_action.library_item != null`).
+- **Same-generation A&M-over-Agenda dedup:** if both `<X> Agenda` and
+  `<X> Agenda & Materials` exist (where `<X>` ∈ `{New, Updated}` and after
+  `_strip_preliminary`), drop the plain-Agenda one — A&M contains Agenda.
+  Mixed generations are kept.
+- **Order:** `run_timestamp` desc so the newest sibling is on top.
+
+The deduped list flows as `librarySiblings: AlertRow[]` to the modal. The
+modal renders one `<LibraryItemAndAgendaCard sibRow={…} />` instance per
+entry. React treats each `key={urlKey(sibRow)}` as a separate component
+instance — every card has its own independent state (edits, deletions,
+publish status, autosaved draft, KB ingest state).
+
+**Default-expanded behavior:** `defaultExpanded={idx === 0}`. The
+most-recent sibling (top of list) opens expanded; the rest collapse into
+`<details>` summaries showing `[status dot] [title] [NEW/UPDATE badge]`.
+When there's only one card (`libraryCards.length === 1`), the card renders
+inline without the `<details>` wrapper so the single-sibling layout matches
+pre-refactor exactly.
+
+**Nested component boundaries:** The `LibraryItemAndAgendaCard` component
+is module-level, defined above `ContentGateModal` in
+`src/components/ContentGateModal.tsx`. It owns:
+
+- Draft load/autosave/unmount-flush effects, scoped by that sibling's
+  `library_item_url` (slug writes to
+  `s3://<bucket>/content_gate_drafts/<agent_call_id>/<sha256(url)[:16]>.json`).
+- Bubble `libraryitem` record fetch (`/api/bubble/record?agent_call_id=X&object_type=libraryitem&library_item_url=Y`).
+  The route was extended on 2026-12-08 to accept `library_item_url` so
+  sibling rows look up their OWN record instead of first-match-wins.
+- Doc-extraction fetch filtered to `library_item_url`.
+- Per-sibling KB ingest state (seeded from `namespace_ingests` +
+  `ingest_status` on THAT row).
+- `handlePublishLibItem` / `handleCreateAgendaItems` / `handlePublishDocument`
+  — all scoped by `siblingUrl` via `/api/bubble/sync` and `/api/alerts/patch-row`
+  body params.
+
+**Child → parent aggregation:** The card reports upward via callbacks so
+the single shared Event card can gate its publish correctly:
+
+- `onLibIdStamped(url, bubble_library_item_id)` — modal maintains
+  `libIdsByUrl` for the event's agenda-array union (Phase 3 wiring).
+- `onTopicsStamped(url, topics)` — modal unions these into
+  `unionedTopics` and injects them as the event's `Chronicle Topics` payload
+  on publish.
+- `onLibSectionChanged(url, which, state)` — modal maintains
+  `libSectionsByUrl`. `handlePublishEvent` calls `anyLibNotDone()` which
+  walks every sibling with a library action and blocks until all are
+  `"done"`.
+- `openValidationPopup(popup)` — card forwards validation 400s to the
+  modal-level popup so the "Create Anyway" confirm UI stays single.
+
+**Executor scoping (already in place from Phase 1):** `/api/bubble/sync`,
+`/api/alerts/patch-row`, and `/api/content-gate/draft` all accept
+`library_item_url` in the request body. When the card passes it, the
+TypeScript executor's `patchRow(rows, agentCallId, fields, libraryItemUrl?)`
+matches `(call_id, url)` instead of first-match-wins.
+
+**Shared at modal level:** `schemaLabels`, `bubbleOptions`, `validation`,
+`validationPopup`, event section (`eventEdits`, `eventRecord`,
+`eventDeleted`, `eventSection`, `handlePublishEvent`), transcript KB state +
+`handlePublishTranscript`. These are either strict primary-row concerns
+(transcript, event datetime) or single-request shared responses (validation,
+schema). Phase 3 can split validation per-URL if cross-sibling type/org
+differences warrant it.
+
+**What stayed the same for single-sibling rows:** every existing autosave
+S3 key, API payload shape, executor path, and UI frame. The nested
+component's render body is a verbatim port of the pre-refactor inline
+JSX, so single-doc rows should render pixel-identically.
 
 ### Sibling-row stamp scoping
 
@@ -983,38 +1060,92 @@ compat; see `bubble-sync-eidarix.ts` for the current path).
 
 ---
 
-## 12. State in `ContentGateModal`
+## 12. State split: `ContentGateModal` vs `LibraryItemAndAgendaCard`
+
+Post-Phase 2 (2026-12-08) the modal is split into a shared shell and a
+per-sibling nested component. Each sibling library-item card is a separate
+React instance with its own hooks — isolation is enforced by React's
+`key={urlKey(sibRow)}` on the map, not by manual keying of state objects.
+
+### `ContentGateModal` (shared shell)
 
 ```
-Static reference (from the alert row):
-  bubble_action, eventPreview, libPreview, agenda_item_previews
+Static reference:
+  row                  : AlertRow                     — elected primary (event context)
+  librarySiblings      : AlertRow[]                   — deduped multi-doc list
+  libraryCards         : AlertRow[]                   — librarySiblings ?? [row]
 
-Fetched async:
+Fetched async (shared across all cards):
   schemaLabels         : Record<string, string> | null         (/api/schema)
   bubbleOptions        : BubbleOptionsMap                      (/api/bubble/options × 4)
   validation           : ValidationResult | "loading" | null   (/api/bubble/validate)
-  docExtractionRows    : Record<string, unknown>[]             (/api/document-extractions)
+
+Event-level state:
+  eventEdits           : Record<string, string>
   eventRecord          : BubbleRecord | null                   (/api/bubble/record)
-  libRecord            : BubbleRecord | null                   (/api/bubble/record)
+  loadingEventRecord   : boolean
+  eventDeleted         : boolean
+  eventSection         : SectionState                — single state replacing sections.event
+
+Transcript KB (primary-only — one transcript per meeting):
+  transcriptKbState    : Record<namespace, SectionState>
+
+Aggregated from sibling cards (via callbacks):
+  libIdsByUrl          : Record<url, string>         — stamped library ids
+  topicsByUrl          : Record<url, string[]>       — per-sibling topic lists
+  libSectionsByUrl     : Record<url, { library_item: SectionState; agenda_items: SectionState }>
+
+Modal popup:
+  validationPopup      : ValidationPopup | null      — shared "Create Anyway" UI
+
+Derived:
+  unionedTopics        : string[]                    — union of topicsByUrl values
+  eventFields          : FieldEntry[]
+  anyLibNotDone()      : boolean                     — gate for event publish
+```
+
+### `LibraryItemAndAgendaCard` (per-sibling, one instance per library card)
+
+```
+Static reference (from sibRow):
+  sibRow, bubbleAction, libPreview, eventPreview, storedAgendaItems
+  siblingUrl, scopeUrl                               — url key for scoping
+
+Fetched async (scoped by siblingUrl):
+  docExtractionRows    : Record<string, unknown>[]   (/api/document-extractions?agent_call_id=X)
+                                                     — filtered to docFetchUrl client-side
+  libRecord            : BubbleRecord | null         (/api/bubble/record?agent_call_id=X&object_type=libraryitem&library_item_url=Y)
+  draftLoaded          : boolean                     (/api/content-gate/draft?agent_call_id=X&library_item_url=Y)
+  kbIngestState        : Record<namespace, SectionState>   — seeded from sibRow.namespace_ingests
 
 User-driven state:
-  deletedNewIndices    : Set<number>                           — removed agenda item indices
-  agendaItemEdits      : Record<number, Record<string, string>> — per-item field edits
-  eventEdits           : Record<string, string>                — event field edits
-  libEdits             : Record<string, string>                — library field edits
+  libEdits             : Record<string, string>      — this card's library field edits
+  libItemDeleted       : boolean                     — delete toggle for this lib
+  deletedNewIndices    : Set<number>
+  deletedExistingIndices : Set<number>
+  agendaItemEdits      : Record<number, Record<string, string>>
+
+Per-card sections:
+  sections : Record<"library_item"|"agenda_items", SectionState>
+             reported upward via onLibSectionChanged(url, which, state)
 
 Derived (useMemo):
-  derivedDate          : string   — type-based date for lib item
+  derivedDate          : string                      — per this card's lib type
+  libFields            : FieldEntry[]
+  displayedAgendaItems : AgendaItemPreview[]
   libraryVectorStoreOptions : VectorStoreOption[]
-  activeNewAgendaItems : AgendaItemPreview[]  — new items after edits+deletions
-  activeAgendaItems    : AgendaItemPreview[]  — activeNew + existing
-  displayedAgendaItems : AgendaItemPreview[]  — activeAgendaItems enriched for display
-  eventFields, libFields : FieldEntry[]
 
-Per-section control:
-  sections : Record<"event"|"library_item"|"agenda_items"|"transcript"|"document", SectionState>
-             where SectionState = { status: "idle"|"loading"|"done"|"error", error? }
+Effects:
+  — draft load (per siblingUrl)
+  — draft autosave (debounce 1s, per siblingUrl)
+  — draft unmount flush (keepalive, per siblingUrl)
+  — libRecord fetch (when libAction === "update")
+  — doc-extraction fetch
+  — onTopicsStamped seed when displayedAgendaItems changes
+  — onLibSectionChanged relay when sections.*.status changes
 ```
+
+`SectionState = { status: "idle"|"loading"|"done"|"error"|"duplicate", error?, existing_namespace?, existing_title?, detail? }`
 
 ---
 
